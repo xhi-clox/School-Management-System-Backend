@@ -110,7 +110,12 @@ async function main() {
 
   for (const exam of exams) {
     console.log(`\n=== ${exam.name} (${exam.id}) status=${exam.status} type=${exam.type && exam.type.name} ===`);
-    const schedules = await prisma.examSchedule.findMany({ where: { examId: exam.id }, include: { subject: true } });
+    // `class` is required to match a result to the right schedule: the same
+    // subject can be scheduled on different mark scales per class (e.g. ICT is
+    // 50 marks in Class 3 but 100 in Class 1). Without it, every result for a
+    // subject matched the first schedule for that subject and was graded
+    // against the wrong template.
+    const schedules = await prisma.examSchedule.findMany({ where: { examId: exam.id }, include: { subject: true, class: true } });
     const liveBands = await prisma.gradingSystem.findMany({ where: { examTypeId: exam.typeId } });
 
     const matchesSubject = (s) => {
@@ -161,6 +166,7 @@ async function main() {
     for (const r of results) {
       const st = r.student;
       const schedule = freshSchedules.find((s) => s.subjectId === r.subjectId && s.class && s.class.name === st.class && s.class.section === st.section)
+        || freshSchedules.find((s) => s.subjectId === r.subjectId && s.class && s.class.name === st.class && !s.class.section)
         || freshSchedules.find((s) => s.subjectId === r.subjectId && !s.class)
         || freshSchedules.find((s) => s.subjectId === r.subjectId);
       if (!schedule) continue;

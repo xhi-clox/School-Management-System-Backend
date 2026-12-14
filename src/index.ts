@@ -2469,6 +2469,71 @@ async function fetchTemplateTotalFull(
   return row && (row.totalFull ?? 0) > 0 ? row.totalFull : null;
 }
 
+// Resolve the effective full-marks scale for a schedule from its grading
+// template and the scale the caller explicitly asked for.
+//
+// Mark-based templates (totalFull < 100) are authoritative: their bands are
+// printed as raw marks out of that total, so a "50 Marks" exam must always use
+// 50-mark schedules. Percentage-style templates (totalFull >= 100) are
+// scale-agnostic (bands rebase to percentages), so a preset can mix 50-mark and
+// 100-mark papers inside the same exam. Honouring the explicit scale here is
+// what keeps e.g. Drawing/ICT at 50 marks in a 100-mark exam instead of
+// silently upgrading every subject to the template total.
+function resolveTemplateScale(
+  templateTotalFull: number | null | undefined,
+  requestedFullMarks?: number | null
+): number | null {
+  const tpl = Number(templateTotalFull) || 0;
+  const requested = Number(requestedFullMarks) || 0;
+  if (tpl > 0 && tpl < 100) return tpl;
+  if (requested > 0) return requested;
+  return tpl > 0 ? tpl : null;
+}
+
+// Index of grading templates keyed by their own mark scale (totalFull). A
+// schedule must be graded against the template whose bands are expressed on the
+// same scale as its paper: a 50-mark paper belongs to the "50 Marks" template,
+// a 100-mark paper to the "100 Marks" template. Percentage-style bands (>= 100)
+// still rebase to percentages, but choosing the scale-matching template keeps
+// raw-mark bands (e.g. A+ 46-50 out of 50) authoritative.
+type GradingScaleIndex = Map<number, string[]>;
+
+async function buildGradingScaleIndex(
+  db: Prisma.TransactionClient | PrismaClient = prisma
+): Promise<GradingScaleIndex> {
+  const rows = await db.gradingSystem.findMany({
+    where: { totalFull: { gt: 0 } },
+    select: { examTypeId: true, totalFull: true },
+  });
+  const index: GradingScaleIndex = new Map();
+  for (const row of rows) {
+    const full = Number(row.totalFull) || 0;
+    if (!full || !row.examTypeId) continue;
+    const list = index.get(full) ?? [];
+    if (!list.includes(row.examTypeId)) list.push(row.examTypeId);
+    index.set(full, list);
+  }
+  return index;
+}
+
+// Pick the grading template that matches a schedule's full-marks scale. Prefers
+// an explicitly requested template when its scale matches, then the exam's own
+// template, then any template on that scale. Falls back to the requested/exam
+// template when no template exists for the scale.
+function pickGradingTypeForScale(
+  index: GradingScaleIndex,
+  fullMarks: number | null | undefined,
+  preferredTypeId: string | null | undefined,
+  examTypeId: string | null | undefined
+): string | null {
+  const full = Number(fullMarks) || 0;
+  const candidates = full > 0 ? index.get(full) ?? [] : [];
+  if (preferredTypeId && candidates.includes(preferredTypeId)) return preferredTypeId;
+  if (examTypeId && candidates.includes(examTypeId)) return examTypeId;
+  if (candidates.length > 0) return candidates[0];
+  return preferredTypeId || examTypeId || null;
+}
+
 // Resolve which grading template id a schedule should use (explicit override ->
 // exam type). Used by both snapshot capture and grade calculation.
 function resolveGradingTypeId(
@@ -4278,7 +4343,7 @@ app.post('/schedules', authMiddleware, checkRole(['Admin']), async (req: Request
     subjectId: z.string().min(1),
     date: z.string().min(1),
     startTime: z.string().min(1),
-    endTime: z.string().min(1),
+    endTime: z.string().min(1).optional(),
     fullMarks: z.number().min(0),
     passMarks: z.number().min(0).optional(),
     // Component full marks
@@ -4327,35 +4392,39 @@ app.post('/schedules', authMiddleware, checkRole(['Admin']), async (req: Request
   });
 
   // Resolve the grading template for this schedule (explicit override -> exam type).
-  const resolvedGradingTypeId = resolveGradingTypeId(
-    gradingTypeId,
-    (await prisma.exam.findUnique({ where: { id: examId }, select: { typeId: true } }))?.typeId
-  );
+  const examTypeId = (await prisma.exam.findUnique({ where: { id: examId }, select: { typeId: true } }))?.typeId;
 
   // The grading template defines the mark scale for marks entry and grading.
-  // When a template resolves, its totalFull (e.g. 50 for "50 Marks") is the
-  // authoritative full marks â€” it overrides any client-supplied fullMarks that
-  // assumed the wrong scale. Component full marks are re-derived to match.
-  const tplTotalFull = await fetchTemplateTotalFull(resolvedGradingTypeId);
-  const {
-    fullMarks: effFull,
-    writtenFullMarks: effWrittenFull,
-    mcqFullMarks: effMcqFull,
-    practicalFullMarks: effPracticalFull,
-  } = tplTotalFull
-    ? (() => {
-        const cfg = defaultComponentConfig(tplTotalFull, {
-          mcqIncluded: mcqFullMarks > 0,
-          practicalIncluded: practicalFullMarks > 0,
-        });
-        return {
-          fullMarks: tplTotalFull,
-          writtenFullMarks: cfg.writtenFull,
-          mcqFullMarks: cfg.mcqFull,
-          practicalFullMarks: cfg.practicalFull,
-        };
-      })()
-    : { fullMarks, writtenFullMarks, mcqFullMarks, practicalFullMarks };
+  // A mark-based template (e.g. 50 for "50 Marks") is authoritative and
+  // overrides any client-supplied fullMarks that assumed the wrong scale.
+  // A percentage-style template (100) is scale-agnostic, so an explicitly
+  // supplied per-subject scale (e.g. a 50-mark Drawing paper) is preserved.
+  const requestedGradingTypeId = resolveGradingTypeId(gradingTypeId, examTypeId);
+  const tplTotalFull = await fetchTemplateTotalFull(requestedGradingTypeId);
+  const effFull = resolveTemplateScale(tplTotalFull, fullMarks) ?? fullMarks;
+
+  // Grade the paper with the template that matches its scale: 50-mark papers
+  // use the "50 Marks" system, 100-mark papers the "100 Marks" system.
+  const gradingScaleIndex = await buildGradingScaleIndex();
+  const resolvedGradingTypeId = pickGradingTypeForScale(
+    gradingScaleIndex,
+    effFull,
+    gradingTypeId || null,
+    examTypeId
+  );
+
+  let effWrittenFull = writtenFullMarks;
+  let effMcqFull = mcqFullMarks;
+  let effPracticalFull = practicalFullMarks;
+  if (tplTotalFull) {
+    const cfg = defaultComponentConfig(effFull, {
+      mcqIncluded: mcqFullMarks > 0,
+      practicalIncluded: practicalFullMarks > 0,
+    });
+    effWrittenFull = cfg.writtenFull;
+    effMcqFull = cfg.mcqFull;
+    effPracticalFull = cfg.practicalFull;
+  }
 
   // Universal default grading scheme (100 / pass 33). When per-component pass
   // marks or the overall pass mark are not supplied, derive them from which
@@ -4374,7 +4443,7 @@ app.post('/schedules', authMiddleware, checkRole(['Admin']), async (req: Request
   const scheduleData = {
     date: new Date(date),
     startTime,
-    endTime,
+    endTime: endTime || startTime,
     fullMarks: effFull,
     passMarks: effPassMarks,
     writtenFullMarks: effWrittenFull,
@@ -4408,31 +4477,53 @@ app.post('/schedules', authMiddleware, checkRole(['Admin']), async (req: Request
   res.json(schedule);
 });
 
+// Edit a single scheduled exam. Timing/room/order/date are always editable;
+// the mark scale is intentionally not touched here (see /schedules/bulk lock).
 app.put('/schedules/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
-  const schema = z.object({
-    startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Start time must be in HH:mm format'),
-    endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'End time must be in HH:mm format'),
-  });
+  const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const schema = z
+    .object({
+      startTime: z.string().regex(timeRe, 'Start time must be in HH:mm format').optional(),
+      endTime: z.string().regex(timeRe, 'End time must be in HH:mm format').optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format').optional(),
+      sortOrder: z.number().int().min(0).nullable().optional(),
+      roomNo: z.string().max(60).nullable().optional(),
+    })
+    .refine((d) => Object.keys(d).length > 0, { message: 'Nothing to update' });
+
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const { startTime, endTime } = parsed.data;
-  if (endTime <= startTime) {
-    return res.status(400).json({ error: 'End time must be after start time' });
-  }
-
   try {
+    const existing = await prisma.examSchedule.findUnique({ where: { id: req.params.id } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Schedule not found' });
+    }
+
+    const startTime = parsed.data.startTime ?? existing.startTime;
+    // Only the start time is meaningful for an exam now. When no explicit end
+    // time is supplied, keep the legacy column equal to the start time.
+    const endTime = parsed.data.endTime ?? (parsed.data.startTime ? parsed.data.startTime : existing.endTime);
+    if (endTime < startTime) {
+      return res.status(400).json({ error: 'End time cannot be before start time' });
+    }
+
+    const data: Prisma.ExamScheduleUpdateInput = { startTime, endTime };
+    if (parsed.data.date) data.date = new Date(`${parsed.data.date}T00:00:00.000Z`);
+    if (parsed.data.sortOrder !== undefined) data.sortOrder = parsed.data.sortOrder;
+    if (parsed.data.roomNo !== undefined) data.roomNo = parsed.data.roomNo || null;
+
     const schedule = await prisma.examSchedule.update({
       where: { id: req.params.id },
-      data: { startTime, endTime },
+      data,
     });
     res.json(schedule);
   } catch (error: any) {
     if (error.code === 'P2025') {
       return res.status(404).json({ error: 'Schedule not found' });
     }
-    console.error('Update schedule time error:', error);
-    res.status(500).json({ error: 'Failed to update schedule time', details: error.message });
+    console.error('Update schedule error:', error);
+    res.status(500).json({ error: 'Failed to update schedule', details: error.message });
   }
 });
 
@@ -4524,13 +4615,19 @@ app.post('/schedules/bulk', authMiddleware, checkRole(['Admin']), async (req: Re
     // Resolve templates/snapshots once per grading type. Doing this inside the
     // per-row transaction loop caused 4 extra Neon round-trips per row and made
     // large schedule saves exceed Prisma's 5s interactive-transaction timeout.
+    const gradingScaleIndex = await buildGradingScaleIndex();
     const gradingInfo = new Map<string, { totalFull: number | null; snapshot: any }>();
+    const getGradingTemplateInfo = async (typeId: string | null | undefined) => {
+      if (!typeId) return { totalFull: null, snapshot: null } as { totalFull: number | null; snapshot: any };
+      if (gradingInfo.has(typeId)) return gradingInfo.get(typeId)!;
+      const totalFull = await fetchTemplateTotalFull(typeId);
+      const snapshot = totalFull ? await buildGradingSnapshot(typeId, totalFull) : null;
+      const info = { totalFull, snapshot };
+      gradingInfo.set(typeId, info);
+      return info;
+    };
     for (const rawGradingTypeId of new Set(items.map((i) => i.gradingTypeId).filter((v): v is string => !!v))) {
-      const resolvedId = resolveGradingTypeId(rawGradingTypeId, exam.typeId);
-      if (!resolvedId) continue;
-      const totalFull = await fetchTemplateTotalFull(resolvedId);
-      const snapshot = totalFull ? await buildGradingSnapshot(resolvedId, totalFull) : null;
-      gradingInfo.set(resolvedId, { totalFull, snapshot });
+      await getGradingTemplateInfo(resolveGradingTypeId(rawGradingTypeId, exam.typeId));
     }
 
     const saved: any[] = [];
@@ -4548,6 +4645,7 @@ app.post('/schedules/bulk', authMiddleware, checkRole(['Admin']), async (req: Re
         if (item.date) data.date = new Date(item.date);
         if (item.startTime !== undefined) data.startTime = item.startTime;
         if (item.endTime !== undefined) data.endTime = item.endTime;
+        else if (item.startTime !== undefined) data.endTime = item.startTime;
         if (item.fullMarks !== undefined) data.fullMarks = item.fullMarks;
         if (item.passMarks !== undefined) data.passMarks = item.passMarks;
         if (item.writtenFullMarks !== undefined) data.writtenFullMarks = item.writtenFullMarks;
@@ -4560,25 +4658,41 @@ app.post('/schedules/bulk', authMiddleware, checkRole(['Admin']), async (req: Re
         if (item.roomNo !== undefined) data.roomNo = item.roomNo || null;
         if (item.sortOrder !== undefined) data.sortOrder = item.sortOrder;
 
-        // Resolve the grading template for this item and let its totalFull define
-        // the mark scale. When a template resolves, its totalFull (e.g. 50 for the
-        // "50 Marks" template) overrides any client-supplied fullMarks/component
-        // fulls that assumed the wrong scale, so marks entry, grading and display
-        // all use the template's scale.
-        const resolvedGradingTypeId = item.gradingTypeId
-          ? resolveGradingTypeId(item.gradingTypeId, exam.typeId)
-          : null;
-        const templateInfo = resolvedGradingTypeId ? gradingInfo.get(resolvedGradingTypeId) : null;
-        const tplTotalFull = templateInfo?.totalFull ?? null;
-        if (tplTotalFull) {
-          const cfg = defaultComponentConfig(tplTotalFull, {
+        // Resolve the grading template for this item. The effective scale comes
+        // from the item's own fullMarks (percentage-style templates are
+        // scale-agnostic) or, for mark-based templates (< 100), the template.
+        // The template is then chosen to MATCH that scale, so a 50-mark paper is
+        // graded by the "50 Marks" template (A+ 46-50 out of 50) even inside a
+        // 100-mark exam, and a 100-mark paper by the "100 Marks" template.
+        const requestedGradingTypeId = resolveGradingTypeId(item.gradingTypeId, exam.typeId);
+        const requestedTemplate = await getGradingTemplateInfo(requestedGradingTypeId);
+        const scaleFull = resolveTemplateScale(requestedTemplate?.totalFull, item.fullMarks ?? data.fullMarks);
+        const resolvedGradingTypeId = pickGradingTypeForScale(
+          gradingScaleIndex,
+          scaleFull,
+          item.gradingTypeId || null,
+          exam.typeId
+        );
+        const templateInfo = resolvedGradingTypeId === requestedGradingTypeId
+          ? requestedTemplate
+          : await getGradingTemplateInfo(resolvedGradingTypeId);
+        if (scaleFull) {
+          const cfg = defaultComponentConfig(scaleFull, {
             mcqIncluded: (data.mcqFullMarks ?? 0) > 0 || (item.mcqFullMarks ?? 0) > 0,
             practicalIncluded: (data.practicalFullMarks ?? 0) > 0 || (item.practicalFullMarks ?? 0) > 0,
           });
-          data.fullMarks = tplTotalFull;
+          data.fullMarks = scaleFull;
           data.writtenFullMarks = cfg.writtenFull;
           data.mcqFullMarks = cfg.mcqFull;
           data.practicalFullMarks = cfg.practicalFull;
+        }
+        // Persist the resolved template when it is a real per-subject override
+        // (e.g. the 50 Marks template inside a 100 Marks exam). When it matches
+        // the exam's own type, store null so the default fallback still works.
+        if (resolvedGradingTypeId && resolvedGradingTypeId !== exam.typeId) {
+          data.gradingTypeId = resolvedGradingTypeId;
+        } else if (item.gradingTypeId !== undefined) {
+          data.gradingTypeId = null;
         }
 
         // Fill omitted pass marks from the universal default scheme (100 / pass 33),
@@ -4639,6 +4753,9 @@ app.post('/schedules/bulk', authMiddleware, checkRole(['Admin']), async (req: Re
         const where = { examId, subjectId: item.subjectId, classId: item.classId || null };
         const existing = await tx.examSchedule.findFirst({ where });
         const base = { examId, subjectId: item.subjectId, classId: item.classId || null, ...data };
+        // endTime is a required legacy column; exams now only carry a start time.
+        if (!base.startTime) base.startTime = '00:00';
+        if (!base.endTime) base.endTime = base.startTime;
         if (existing) {
           // Preserve the existing snapshot when this item did not supply a grading template.
           const updateData = gradingSnapshot ? data : { ...data, gradingSnapshot: existing.gradingSnapshot ?? undefined };
@@ -4705,6 +4822,7 @@ app.post('/schedules/reorder', authMiddleware, checkRole(['Admin']), async (req:
         if (item.date) data.date = new Date(item.date);
         if (item.startTime !== undefined) data.startTime = item.startTime;
         if (item.endTime !== undefined) data.endTime = item.endTime;
+        else if (item.startTime !== undefined) data.endTime = item.startTime;
         return prisma.examSchedule.update({ where: { id: item.id }, data });
       })
     );
@@ -4957,7 +5075,27 @@ app.post('/exam-presets/apply', authMiddleware, checkRole(['Admin']), async (req
       const scale = oldFull > 0 && newFull > 0 ? newFull / oldFull : 1;
       const oldPass = Number(subj.passMarks) || 0;
       const newPass = oldPass > 0 ? Math.round(oldPass * scale) : null;
-      return { fullMarks: newFull || null, passMarks: newPass };
+      const fullMarks = newFull || null;
+      if (!fullMarks) return { fullMarks: null, passMarks: newPass };
+      // Keep the scheduled component fulls on the preset's own scale. Without
+      // this, auto-applied rows fall back to the exam template's component
+      // split during marks entry (e.g. a 50-mark paper would accept 100).
+      const cfg = defaultComponentConfig(fullMarks, {
+        mcqIncluded: (Number(subj.mcqFullMarks) || 0) > 0,
+        practicalIncluded: (Number(subj.practicalFullMarks) || 0) > 0,
+      });
+      const passMarks = newPass ?? cfg.totalPass;
+      const split = (cfg.mcqFull || 0) + (cfg.practicalFull || 0) > 0;
+      return {
+        fullMarks,
+        passMarks,
+        writtenFullMarks: cfg.writtenFull,
+        mcqFullMarks: cfg.mcqFull,
+        practicalFullMarks: cfg.practicalFull,
+        writtenPassMarks: split ? cfg.writtenPass : passMarks,
+        mcqPassMarks: cfg.mcqPass,
+        practicalPassMarks: cfg.practicalPass,
+      };
     };
 
     // resolve selected classes -> concrete SchoolClass ids (grade name + optional section)
@@ -5043,6 +5181,13 @@ app.post('/exam-presets/apply', authMiddleware, checkRole(['Admin']), async (req
       }
       // persist computed rows (idempotent per exam/subject/class)
       const saved: any[] = [];
+      const gradingScaleIndex = await buildGradingScaleIndex();
+      const snapshotCache = new Map<string, any>();
+      const snapshotFor = async (typeId: string, fullMarks: number | null) => {
+        const key = `${typeId}|${fullMarks ?? 0}`;
+        if (!snapshotCache.has(key)) snapshotCache.set(key, await buildGradingSnapshot(typeId, fullMarks));
+        return snapshotCache.get(key);
+      };
       await prisma.$transaction(async (tx) => {
         if (d.replace) {
           const targetClassIds = Array.from(new Set(resolved.map((r) => r.classId).filter((v): v is string => !!v)));
@@ -5057,14 +5202,28 @@ app.post('/exam-presets/apply', authMiddleware, checkRole(['Admin']), async (req
         }
         for (const b of built) {
           const where = { examId: d.examId, subjectId: b.subjectId, classId: b.classId || null };
+          // Grade each row with the template that matches its paper scale, so a
+          // 50-mark preset subject inside a 100-mark exam uses the 50-mark bands.
+          const rowScale = Number(b.fullMarks) || presetTemplateFull || null;
+          const rowTypeId = pickGradingTypeForScale(gradingScaleIndex, rowScale, null, exam.typeId);
+          const rowSnapshot = rowTypeId
+            ? await snapshotFor(rowTypeId, rowScale)
+            : presetGradingSnapshot;
           const data = {
             date: new Date(b.date),
             startTime: b.startTime,
             endTime: b.endTime,
             fullMarks: b.fullMarks,
             passMarks: b.passMarks,
+            writtenFullMarks: b.writtenFullMarks ?? null,
+            mcqFullMarks: b.mcqFullMarks ?? null,
+            practicalFullMarks: b.practicalFullMarks ?? null,
+            writtenPassMarks: b.writtenPassMarks ?? null,
+            mcqPassMarks: b.mcqPassMarks ?? null,
+            practicalPassMarks: b.practicalPassMarks ?? null,
+            gradingTypeId: rowTypeId && rowTypeId !== exam.typeId ? rowTypeId : null,
             sortOrder: b.sortOrder,
-            ...(presetGradingSnapshot ? { gradingSnapshot: presetGradingSnapshot as any } : {}),
+            ...(rowSnapshot ? { gradingSnapshot: rowSnapshot as any } : {}),
           };
           const existing = await tx.examSchedule.findFirst({ where });
           if (existing) saved.push(await tx.examSchedule.update({ where: { id: existing.id }, data }));
@@ -10466,6 +10625,15 @@ function formatCardDate(d: Date | string | number | null | undefined): string {
   return `${date.getDate()} ${DAYS[date.getDay()]} ${MONTHS[date.getMonth()]}`;
 }
 
+// Format a time for display: "9:15 AM". Exam times are stored as "HH:mm".
+function formatClockTime(time: string | null | undefined): string {
+  if (!time) return '';
+  const match = /^(\d{1,2}):(\d{2})/.exec(time);
+  if (!match) return time;
+  const hours = parseInt(match[1], 10);
+  return `${hours % 12 || 12}:${match[2]} ${hours >= 12 ? 'PM' : 'AM'}`;
+}
+
 // Plain date string, e.g. "2026-08-05"
 function toDateStr(d: Date | string | number | null | undefined): string {
   if (!d) return '';
@@ -10628,7 +10796,7 @@ app.get('/student/dashboard', authMiddleware, authMiddleware, checkRole(['Studen
         subject: s.subject.name,
         type: s.exam.name,
         date: formatCardDate(s.date),
-        time: `${s.startTime} - ${s.endTime}`,
+        time: formatClockTime(s.startTime),
       }));
 
     const pendingAssignments: never[] = [];
@@ -11031,7 +11199,7 @@ app.get('/student/exam-schedule', authMiddleware, authMiddleware, checkRole(['St
         date: formatCardDate(s.date),
         examName: s.exam.name,
         subject: s.subject.name,
-        time: `${s.startTime} - ${s.endTime}`,
+        time: formatClockTime(s.startTime),
         room: s.roomNo || 'TBA',
         status: new Date(s.date) < today ? 'Completed' : 'Upcoming',
       }))
