@@ -1709,6 +1709,88 @@ app.get('/students/:id/results', authMiddleware, checkRole(['Admin']), async (re
   }
 });
 
+app.post('/students/marksheet-insights', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  try {
+    const schema = z.object({
+      academicYear: z.string().trim().min(4),
+      studentIds: z.array(z.string().min(1)).min(1).max(2000),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+    const { academicYear } = parsed.data;
+    const studentIds = [...new Set(parsed.data.studentIds)];
+    const { start, end } = academicYearRange(academicYear);
+    if (!start || !end) return res.status(400).json({ error: 'A valid academicYear is required' });
+
+    const insights = new Map(studentIds.map((studentId) => [
+      studentId,
+      {
+        studentId,
+        attendance: { present: 0, total: 0, percentage: 0 },
+        exams: [] as Array<{ examId: string; examName: string; percentage: number; gpa: number; grade: string; position: number }>,
+      },
+    ]));
+
+    const [attendance, exams] = await Promise.all([
+      prisma.attendance.findMany({
+        where: { studentId: { in: studentIds }, date: { gte: start, lt: end } },
+        select: { studentId: true, status: true },
+      }),
+      prisma.exam.findMany({
+        where: { academicYear },
+        orderBy: [{ startDate: 'asc' }, { name: 'asc' }],
+        select: { id: true },
+      }),
+    ]);
+
+    for (const record of attendance) {
+      const student = insights.get(record.studentId);
+      if (!student) continue;
+      student.attendance.total++;
+      if (normalizeAttendanceStatus(record.status) === 'Present') student.attendance.present++;
+    }
+    for (const student of insights.values()) {
+      student.attendance.percentage = student.attendance.total
+        ? round2((student.attendance.present / student.attendance.total) * 100)
+        : 0;
+    }
+
+    for (const exam of exams) {
+      const report = await buildExamReport(exam.id);
+      // Rank inside each class+section, exactly like the report card endpoint.
+      const ranks = new Map<string, number>();
+      const groups = new Map<string, any[]>();
+      for (const row of report.students) {
+        const key = `${row.class ?? ''}||${row.section ?? ''}`;
+        const bucket = groups.get(key);
+        if (bucket) bucket.push(row);
+        else groups.set(key, [row]);
+      }
+      for (const group of groups.values()) {
+        for (const row of rankStudents(group)) ranks.set(row.studentId, row.rank);
+      }
+      for (const result of report.students) {
+        const student = insights.get(result.studentId);
+        if (!student) continue;
+        student.exams.push({
+          examId: exam.id,
+          examName: report.exam.name,
+          percentage: result.percentage,
+          gpa: result.gpa,
+          grade: result.grade,
+          position: ranks.get(result.studentId) ?? 0,
+        });
+      }
+    }
+
+    res.json({ academicYear, students: [...insights.values()] });
+  } catch (error: any) {
+    console.error('Error building marksheet academic insights:', error);
+    res.status(500).json({ error: 'Failed to build marksheet academic insights', details: error.message });
+  }
+});
+
 // Fees/invoices for a student within an academic year
 app.get('/students/:id/fees', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
