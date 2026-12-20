@@ -1,19 +1,14 @@
-import {
-  academicYearForMonth,
-  money,
-  nextInvoiceNumberBlock,
-  roundMoney,
-  type Tx,
-} from './shared';
+import { money, roundMoney } from './shared';
 import {
   Db,
   FeeError,
-  ADMISSION_PERIOD_RE,
   createFeeRecord,
   checkDuplicate,
   findActiveOverride,
-  resolveFeeAmount,
-  prorationForAdmissionDate,
+  computeCharge,
+  pickActiveOverride,
+  toOverrideInput,
+  type AmountSource,
 } from './records';
 
 /**
@@ -38,10 +33,25 @@ export interface PreviewRow {
   section: string | null;
   roll: number | null;
   assignmentAmount: number;
+  baseAmount: number;
   discountAmount: number;
   amount: number;
   overrideReason: string | null;
+  amountSource: AmountSource;
   prorated: boolean;
+  prorationType: string | null;
+  proratedDays: number | null;
+  totalDays: number | null;
+}
+
+/** A student not billed this month because their admission setting starts fees next month. */
+export interface DeferredRow {
+  studentId: string;
+  studentName: string;
+  admissionNo: string | null;
+  className: string | null;
+  section: string | null;
+  reason: string;
 }
 
 export interface MissingRow {
@@ -85,11 +95,14 @@ export interface GenerationPreview {
   missingAssignments: number;
   /** Students excluded because they are not Active. */
   inactive: number;
+  /** Students whose admission-month billing is deferred to next month. */
+  deferred: number;
   totalAmount: number;
   students: PreviewRow[];
   alreadyRecordedRows: AlreadyRecordedRow[];
   missingRows: MissingRow[];
   inactiveRows: InactiveRow[];
+  deferredRows: DeferredRow[];
 }
 
 async function loadEligibleStudents(db: Db) {
@@ -103,6 +116,7 @@ async function loadEligibleStudents(db: Db) {
       section: true,
       roll: true,
       admissionDate: true,
+      admissionProrationMode: true,
       status: true,
     },
   });
@@ -126,6 +140,18 @@ async function filterByClass<T extends { class: string; section?: string | null 
 export async function buildGenerationPreview(db: Db, request: GenerationRequest): Promise<GenerationPreview> {
   const category = await db.feeCategory.findUnique({ where: { id: request.categoryId } });
   if (!category) throw new FeeError(404, 'Fee category not found.');
+  // Preview must reject the same categories the execute path would: checking only
+  // at execute time let the UI offer a run that was guaranteed to fail (or, for an
+  // inactive category, fail row by row after showing a full preview).
+  if (!category.isActive) {
+    throw new FeeError(400, `Fee category "${category.name}" is inactive.`);
+  }
+  if (!category.isGeneratable) {
+    throw new FeeError(
+      400,
+      `"${category.name}" is not generatable in bulk. Add it as an individual fee record instead.`,
+    );
+  }
 
   const allStudents = await loadEligibleStudents(db);
   const scoped = await filterByClass(db, allStudents, request.classId);
@@ -164,13 +190,17 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
   const assignmentByClassId = new Map(assignments.map((a) => [a.classId, a]));
 
   // One query for existing records so previews stay fast on large schools.
+  // One-time categories are checked across ALL periods (one charge per student
+  // per category); recurring categories only for this billing period.
   const existingRecords = await db.feeRecord.findMany({
     where: {
       categoryId: category.id,
-      billingPeriod: request.billingPeriod,
       studentId: { in: students.map((s) => s.id) },
+      // Voided charges do not block re-billing.
+      status: { not: 'voided' },
+      ...(category.frequency === 'once' ? {} : { billingPeriod: request.billingPeriod }),
     },
-    select: { id: true, studentId: true, amount: true },
+    select: { id: true, studentId: true, amount: true, billingPeriod: true },
   });
   const existingByStudent = new Map(existingRecords.map((r) => [r.studentId, r]));
 
@@ -180,31 +210,21 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
       OR: [{ billingPeriod: request.billingPeriod }, { billingPeriod: null }],
       studentId: { in: students.map((s) => s.id) },
     },
+    // Deterministic (newest first) so legacy duplicate overrides resolve the same way
+    // as findActiveOverride used by createFeeRecord.
+    orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
   });
-  const now = new Date();
-  const activeOverrides = new Map<string, (typeof overrides)[number]>();
+  const overridesByStudent = new Map<string, typeof overrides>();
   for (const o of overrides) {
-    const from = o.validFrom ? new Date(o.validFrom) : null;
-    const to = o.validTo ? new Date(o.validTo) : null;
-    if (from && from.getTime() > now.getTime()) continue;
-    if (to && to.getTime() < now.getTime()) continue;
-    const key = `${o.studentId}::${o.billingPeriod ?? '*'}`;
-    if (o.billingPeriod === request.billingPeriod) activeOverrides.set(key, o);
-  }
-  for (const o of overrides) {
-    const key = `${o.studentId}::*`;
-    if (!activeOverrides.has(key) && o.billingPeriod === null) {
-      const from = o.validFrom ? new Date(o.validFrom) : null;
-      const to = o.validTo ? new Date(o.validTo) : null;
-      if (from && from.getTime() > now.getTime()) continue;
-      if (to && to.getTime() < now.getTime()) continue;
-      activeOverrides.set(key, o);
-    }
+    const list = overridesByStudent.get(o.studentId) ?? [];
+    list.push(o);
+    overridesByStudent.set(o.studentId, list);
   }
 
   const students_: PreviewRow[] = [];
   const missingRows: MissingRow[] = [];
   const alreadyRecordedRows: AlreadyRecordedRow[] = [];
+  const deferredRows: DeferredRow[] = [];
 
   for (const student of students) {
     const base = {
@@ -221,7 +241,10 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
         ...base,
         recordId: existing.id,
         amount: roundMoney(existing.amount).toNumber(),
-        reason: `Already has a ${category.name} record for ${request.billingPeriod}.`,
+        reason:
+          category.frequency === 'once'
+            ? `Already has a one-time ${category.name} charge (${existing.billingPeriod}).`
+            : `Already has a ${category.name} record for ${request.billingPeriod}.`,
       });
       continue;
     }
@@ -239,30 +262,41 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
       continue;
     }
 
-    const override = activeOverrides.get(`${student.id}::${request.billingPeriod}`) ?? activeOverrides.get(`${student.id}::*`) ?? null;
-    const proration = prorationForAdmissionDate(student.admissionDate, request.billingPeriod);
-    const resolution = resolveFeeAmount({
+    const override = pickActiveOverride(
+      overridesByStudent.get(student.id) ?? [],
+      request.billingPeriod,
+    );
+    const resolution = computeCharge({
+      categoryFrequency: category.frequency,
+      categoryProratesOnAdmission: category.prorateOnAdmission,
+      studentAdmissionProrationMode: student.admissionProrationMode,
+      admissionDate: student.admissionDate,
+      billingPeriod: request.billingPeriod,
       assignmentAmount: assignment.amount,
-      override: override
-        ? {
-            overrideAmount: override.overrideAmount,
-            overrideDiscount: override.overrideDiscount,
-            discountType: (override.discountType as 'percentage' | 'fixed' | null) ?? null,
-            isWaiver: override.isWaiver,
-            overrideReason: override.overrideReason,
-          }
-        : null,
-      proration,
+      override: override ? toOverrideInput(override) : null,
     });
+
+    if (resolution.billingDeferred) {
+      deferredRows.push({
+        ...base,
+        reason: `Billing for ${category.name} starts next month per the student's admission setting.`,
+      });
+      continue;
+    }
 
     students_.push({
       ...base,
       roll: student.roll,
       assignmentAmount: resolution.assignmentAmount.toNumber(),
+      baseAmount: resolution.baseAmount.toNumber(),
       discountAmount: resolution.discountAmount.toNumber(),
       amount: resolution.finalAmount.toNumber(),
       overrideReason: resolution.overrideReason,
+      amountSource: resolution.amountSource,
       prorated: !!resolution.prorationType,
+      prorationType: resolution.prorationType,
+      proratedDays: resolution.proratedDays,
+      totalDays: resolution.totalDays,
     });
   }
 
@@ -277,11 +311,13 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
     alreadyRecorded: alreadyRecordedRows.length,
     missingAssignments: missingRows.length,
     inactive: inactiveRows.length,
+    deferred: deferredRows.length,
     totalAmount: roundMoney(totalAmount).toNumber(),
     students: students_,
     alreadyRecordedRows,
     missingRows,
     inactiveRows,
+    deferredRows,
   };
 }
 
@@ -295,6 +331,8 @@ export interface GenerationResult {
   missing: number;
   /** Students skipped because they are not Active. */
   inactive: number;
+  /** Students deferred to next month by their admission-month setting. */
+  deferred: number;
   failed: number;
   totalAmount: number;
   createdRecords: Array<{ id: string; studentId: string; amount: number }>;
@@ -306,13 +344,13 @@ export interface GenerationResult {
  * Rows that became duplicates between preview and confirm are reported as skipped
  * instead of aborting the whole run.
  */
-export async function runGeneration(db: Db, request: GenerationRequest): Promise<GenerationResult> {
-  const category = await db.feeCategory.findUnique({ where: { id: request.categoryId } });
-  if (!category) throw new FeeError(404, 'Fee category not found.');
-  if (!category.isGeneratable) {
-    throw new FeeError(400, `"${category.name}" is not generatable in bulk. Add it as an individual fee record instead.`);
-  }
-
+export async function runGeneration(
+  db: Db,
+  request: GenerationRequest,
+  actor?: string | null,
+): Promise<GenerationResult> {
+  // buildGenerationPreview validates the category (exists, active, generatable)
+  // and recomputes amounts fresh, so the run path has no separate validation.
   const preview = await buildGenerationPreview(db, request);
 
   const createdRecords: GenerationResult['createdRecords'] = [];
@@ -321,33 +359,27 @@ export async function runGeneration(db: Db, request: GenerationRequest): Promise
   let waived = 0;
   let totalAmount = money(0);
 
-  // Every invoice created below would otherwise do its own sequence write, which is
-  // hundreds of extra round trips on a run the size of the whole school. One
-  // increment hands out the whole block up front; the index is only advanced for
-  // rows we actually charge, and a shortfall falls back to per-row allocation.
-  const year = Number(request.billingPeriod.slice(0, 4)) || new Date().getFullYear();
-  const academicYear = ADMISSION_PERIOD_RE.test(request.billingPeriod)
-    ? `${year}-ADM`
-    : academicYearForMonth(year, Number(request.billingPeriod.slice(5, 7)) || 1);
-  let block = await nextInvoiceNumberBlock(db as Tx, academicYear, preview.students.length);
-  let blockIndex = 0;
-
   for (const row of preview.students) {
     try {
-      const invoiceNo = blockIndex < block.invoiceNos.length ? block.invoiceNos[blockIndex] : null;
+      // Invoice numbers are allocated inside each record's transaction (see
+      // ensureInvoiceForRecord) so a failed/skipped row rolls its number back
+      // instead of leaving a gap in the sequence.
       const outcome = await createFeeRecord(db, {
         studentId: row.studentId,
-        categoryId: category.id,
+        categoryId: preview.categoryId,
         billingPeriod: request.billingPeriod,
         source: 'bulk_generation',
-        invoiceNo,
+        actor: actor ?? null,
       });
-      blockIndex += 1;
-      createdRecords.push({ id: outcome.record.id, studentId: row.studentId, amount: row.amount });
+      createdRecords.push({
+        id: outcome.record.id,
+        studentId: row.studentId,
+        amount: roundMoney(outcome.record.amount).toNumber(),
+      });
       totalAmount = totalAmount.plus(outcome.record.amount);
       if (outcome.record.status === 'waived') waived += 1;
     } catch (error: any) {
-      if (error?.status === 409) {
+      if (error?.status === 409 || error?.code === 'P2002') {
         skipped += 1;
         continue;
       }
@@ -361,13 +393,14 @@ export async function runGeneration(db: Db, request: GenerationRequest): Promise
 
   return {
     billingPeriod: request.billingPeriod,
-    categoryId: category.id,
-    categoryName: category.name,
+    categoryId: preview.categoryId,
+    categoryName: preview.categoryName,
     created: createdRecords.length,
     skipped,
     waived,
     missing: preview.missingRows.length,
     inactive: preview.inactiveRows.length,
+    deferred: preview.deferredRows.length,
     failed: failedRows.length,
     totalAmount: roundMoney(totalAmount).toNumber(),
     createdRecords,

@@ -32,8 +32,11 @@ import {
   academicYearForMonth,
   normalizeAcademicYear,
   billingMonthStr,
+  dhakaDateKey,
+  dhakaDateParts,
   isVoided,
   PAYMENT_METHODS,
+  normalizePaymentMethod,
   roundMoney as feeRoundMoney,
 } from './fees/shared';
 import { refreshRecordStatus } from './fees/records';
@@ -979,8 +982,15 @@ app.get('/dashboard/financial-details', authMiddleware, authMiddleware, checkRol
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
   const { type, month, year, limit } = parsed.data;
 
+  // Dhaka calendar month bounds (Asia/Dhaka = UTC+6 year-round).
+  const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
   const dateFilter = month && year
-    ? { createdAt: { gte: new Date(year, month - 1, 1), lt: new Date(year, month, 1) } }
+    ? {
+        createdAt: {
+          gte: new Date(Date.UTC(year, month - 1, 1) - DHAKA_OFFSET_MS),
+          lt: new Date(Date.UTC(year, month, 1) - DHAKA_OFFSET_MS),
+        },
+      }
     : {};
 
   try {
@@ -1330,6 +1340,7 @@ app.post('/students', authMiddleware, checkRole(['Admin']), async (req: Request,
       (v) => (typeof v === 'string' ? new Date(v) : undefined),
       z.date().optional()
     ),
+    admissionProrationMode: z.enum(['prorate', 'full', 'next_month']).optional(),
     avatar: z.preprocess(
       (v) => (typeof v === 'string' && (v.trim() === '' || !v.startsWith('http') && !v.startsWith('data:image')) ? undefined : v),
       z.string().optional()
@@ -1447,6 +1458,7 @@ app.put('/students/:id', authMiddleware, checkRole(['Admin']), async (req: Reque
     academicYear: z.string().optional().nullable(),
     shift: z.string().optional().nullable(),
     admissionDate: z.preprocess((v) => (typeof v === 'string' && v ? new Date(v) : v === null ? null : undefined), z.date().optional().nullable()),
+    admissionProrationMode: z.enum(['prorate', 'full', 'next_month']).optional(),
     avatar: z.string().optional().nullable(),
     status: z.string().optional()
   });
@@ -1792,6 +1804,9 @@ app.post('/students/marksheet-insights', authMiddleware, checkRole(['Admin']), a
 });
 
 // Fees/invoices for a student within an academic year
+// Admin student-profile fee history: canonical invoices only. Every FeeRecord
+// bridges to an Invoice, so the legacy StudentFee query and the deprecated
+// `studentFees` response field have been removed with the retired routes.
 app.get('/students/:id/fees', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -1802,6 +1817,7 @@ app.get('/students/:id/fees', authMiddleware, checkRole(['Admin']), async (req: 
     const invoices = await prisma.invoice.findMany({
       where: {
         studentId: id,
+        status: { not: 'voided' },
         OR: [
           { createdAt: { gte: start, lt: end } },
           { dueDate: { gte: start, lt: end } },
@@ -1811,12 +1827,7 @@ app.get('/students/:id/fees', authMiddleware, checkRole(['Admin']), async (req: 
       orderBy: { createdAt: 'desc' },
     });
 
-    const studentFees = await prisma.studentFee.findMany({
-      where: { studentId: id, createdAt: { gte: start, lt: end } },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    res.json({ invoices, studentFees });
+    res.json({ invoices });
   } catch (error: any) {
     console.error('Error fetching student fees:', error);
     res.status(500).json({ error: 'Failed to fetch student fees', details: error.message });
@@ -5553,63 +5564,11 @@ app.delete('/teachers/:id', authMiddleware, checkRole(['Admin']), async (req: Re
   }
 });
 
-// Fees
-app.get('/fees', authMiddleware, authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
-  const fees = await prisma.studentFee.findMany({ orderBy: { createdAt: 'desc' } });
-  res.json(fees);
-});
-
-app.post('/fees', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
-  const schema = z.object({
-    studentId: z.string().min(1),
-    feeType: z.string(),
-    amount: z.number().positive(),
-    discount: z.number().nonnegative().default(0),
-    status: z.enum(['Paid', 'Due', 'Partial']).default('Due'),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-  const fee = await prisma.studentFee.create({ data: parsed.data });
-  res.status(201).json(fee);
-});
-
-app.put('/fees/:id', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
-  const { id } = req.params;
-  const schema = z.object({
-    studentId: z.string().optional(),
-    feeType: z.string().optional(),
-    amount: z.number().optional(),
-    discount: z.number().optional(),
-    status: z.enum(['Paid', 'Due', 'Partial']).optional(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-  const fee = await prisma.studentFee.update({ where: { id }, data: parsed.data });
-  res.json(fee);
-});
-
-// Retired: legacy StudentFee payments bypassed invoices and produced ledger income
-// with no Payment row. All collection now goes through /payments against the
-// Invoice bridge created for every category FeeRecord.
-app.post('/fees/:id/pay', authMiddleware, authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
-  res.status(410).json({
-    error: 'Legacy fee payments are retired. Collect this fee against its invoice via POST /payments.',
-  });
-});
-
-app.delete('/fees/:id', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
-  const { id } = req.params;
-  try {
-    await prisma.studentFee.delete({ where: { id } });
-    res.status(204).send();
-  } catch (error: any) {
-    if (error.code === 'P2025') {
-      return res.status(404).json({ error: 'Fee record not found' });
-    }
-    console.error('Delete fee error:', error);
-    res.status(500).json({ error: 'Failed to delete fee', details: error.message });
-  }
-});
+// Legacy StudentFee routes (GET/POST/PUT/DELETE /fees, POST /fees/:id/pay) were
+// retired through the staged deprecation (headers/logging -> read-only -> removal)
+// and have been removed. New work uses /fees/records via the category fee router
+// mounted below. The StudentFee table and its data are NOT dropped: they stay in
+// the database for audit/export (archived snapshot in _backups).
 
 // Salaries
 app.get('/salaries', authMiddleware, authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
@@ -7222,6 +7181,8 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
       shift: z.string().optional(),
       roll: z.coerce.number().optional(), // Change: added z.coerce.number()
       academicYear: z.string().optional(),
+      admissionDate: z.string().optional(),
+      admissionProrationMode: z.enum(['prorate', 'full', 'next_month']).optional(),
     }),
     guardian: z.object({
       fatherName: z.string().optional(),
@@ -7257,6 +7218,17 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
   if (!pkg) {
     console.error('Package not found:', packageId);
     return res.status(404).json({ error: 'Admission package not found', packageId });
+  }
+
+  // Store the real admission date so admission-month proration (monthly fees)
+  // is calculated from the date the student joined, not the server time.
+  let admissionDate = new Date();
+  if (student.admissionDate) {
+    const parsedAdmissionDate = new Date(student.admissionDate);
+    if (Number.isNaN(parsedAdmissionDate.getTime())) {
+      return res.status(400).json({ error: 'admissionDate must be a valid date.' });
+    }
+    admissionDate = parsedAdmissionDate;
   }
 
   // Start Transaction
@@ -7334,6 +7306,8 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
         guardianEmail: guardian.guardianEmail,
         address: guardian.address || guardian.guardianAddress,
         admissionNo,
+        admissionDate,
+        admissionProrationMode: student.admissionProrationMode ?? 'prorate',
         status: fullyCovered ? 'Active' : 'pending_payment'
       };
 
@@ -7386,19 +7360,25 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
              isRecurring: false,
              frequency: 'once',
              isGeneratable: false,
-             isActive: true
+             isActive: true,
+             prorateOnAdmission: false
            }
          });
        }
 
-       // Create FeeRecord for admission
+       // Calendar year in the school's timezone (Asia/Dhaka), not the host's,
+       // so an admission around New Year cannot land in the previous year.
+       const admissionPeriodYear = dhakaDateParts(admissionDate).year;
+       // Create FeeRecord for admission (one-time package: always charged in full)
        const admissionFeeRecord = await (tx as any).feeRecord.create({
          data: {
            studentId: newStudent.id,
            categoryId: admissionCategory.id,
-           billingPeriod: `${new Date().getFullYear()}-ADM`,
+           billingPeriod: `${admissionPeriodYear}-ADM`,
             amount: totalAmount,
             assignmentAmount: totalAmount,
+            amountSource: 'default',
+            oneTimeKey: `${newStudent.id}:${admissionCategory.id}`,
             source: 'package',
             status: fullyCovered ? 'waived' : 'due',
            notes: `Admission fee for package: ${pkg.name}`
@@ -7418,7 +7398,7 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
        });
 
         // 4. Create Invoice (for backward compatibility)
-        const admissionAcademicYear = academicYearForDate(new Date());
+        const admissionAcademicYear = academicYearForDate(admissionDate);
         const { invoiceNo } = await nextInvoiceNumber(tx, admissionAcademicYear);
         const invoice = await tx.invoice.create({
           data: {
@@ -7426,7 +7406,7 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
             type: 'admission',
             totalAmount,
             status: fullyCovered ? 'paid' : 'unpaid',
-            billingMonth: `${new Date().getFullYear()}-ADM`,
+            billingMonth: `${admissionPeriodYear}-ADM`,
             academicYear: admissionAcademicYear,
             invoiceNo,
             dueDate: new Date(),
@@ -7447,7 +7427,15 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
           entityId: newStudent.id,
           actor: (req as any).user?.email ?? (req as any).user?.name,
           reason: `Admission created with package ${pkg.name}`,
-          meta: { invoiceId: invoice.id, invoiceNo, feeRecordId: admissionFeeRecord.id, amount: Number(totalAmount) },
+          meta: {
+            invoiceId: invoice.id,
+            invoiceNo,
+            feeRecordId: admissionFeeRecord.id,
+            amount: Number(totalAmount),
+            amountSource: 'default',
+            admissionDate: admissionDate.toISOString(),
+            admissionProrationMode: student.admissionProrationMode ?? 'prorate',
+          },
         });
 
         return { student: newStudent, admissionFeeRecord, invoice };
@@ -7466,8 +7454,24 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
 // Payments
 app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const schema = z.object({
-    invoiceId: z.string(),
-    amount: z.number().positive(),
+    invoiceId: z.string().min(1),
+    amount: z
+      .union([z.number(), z.string()])
+      .transform((v, ctx) => {
+        const n = typeof v === 'number' ? v : Number(String(v).trim());
+        if (!Number.isFinite(n)) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Amount must be a valid number.' });
+          return z.NEVER;
+        }
+        // Round to paisa (2dp) before validating/checking balance so a value like
+        // 0.004 cannot pass a positive check and then be stored as 0.00.
+        const rounded = feeRoundMoney(n);
+        if (rounded.lt('0.01')) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Amount must be at least 0.01.' });
+          return z.NEVER;
+        }
+        return rounded;
+      }),
     method: z.string(),
     transactionRef: z.string().optional(),
     receivedBy: z.string().optional(),
@@ -7478,21 +7482,59 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
   const { invoiceId, amount, method, transactionRef, receivedBy, date } = parsed.data;
-  const methodNormalized = (PAYMENT_METHODS as readonly string[]).includes(method) ? method : 'cash';
+  // Reject an unsupported method instead of silently recording it as cash.
+  const methodNormalized = normalizePaymentMethod(method);
+  if (!methodNormalized) {
+    return res.status(400).json({
+      error: `Unsupported payment method "${method}". Allowed: ${PAYMENT_METHODS.join(', ')}.`,
+    });
+  }
+  let paymentDate = new Date();
+  if (date !== undefined && date !== '') {
+    const parsedDate = new Date(date);
+    if (Number.isNaN(parsedDate.getTime())) {
+      return res.status(400).json({ error: 'date must be a valid date.' });
+    }
+    paymentDate = parsedDate;
+  }
   const rawIdempotencyKey = req.headers['idempotency-key'];
   const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+  if (!idempotencyKey) {
+    return res.status(400).json({ error: 'Idempotency-Key header is required.' });
+  }
   if (idempotencyKey.length > 200) {
     return res.status(400).json({ error: 'Idempotency-Key must be at most 200 characters.' });
   }
+  const idempotencyConflictMessage = 'Idempotency-Key was already used for a different payment.';
+  const idempotencyMatches = (existing: { invoiceId: string; amount: any }) =>
+    existing.invoiceId === invoiceId && money(existing.amount).toDecimalPlaces(2).equals(amount);
 
   try {
     const result = await prisma.$transaction(async (tx) => {
       if (idempotencyKey) {
         const existing = await tx.payment.findUnique({ where: { idempotencyKey } });
-        if (existing) return existing;
+        if (existing) {
+          // Same key = retry of the same request. Reusing it for another invoice
+          // or amount is a client bug and must not silently return the old receipt.
+          if (!idempotencyMatches(existing)) throw new HttpError(409, idempotencyConflictMessage);
+          return existing;
+        }
       }
 
       await lockInvoice(tx, invoiceId);
+      if (idempotencyKey) {
+        // Re-check under the invoice lock: a concurrent duplicate request that
+        // started before the first one committed would otherwise see the new
+        // payment in the balance sum below and fail with "exceeds balance"
+        // instead of returning the receipt it already created.
+        const existingAfterLock = await tx.payment.findUnique({ where: { idempotencyKey } });
+        if (existingAfterLock) {
+          if (!idempotencyMatches(existingAfterLock)) {
+            throw new HttpError(409, idempotencyConflictMessage);
+          }
+          return existingAfterLock;
+        }
+      }
       const invoice = await tx.invoice.findUnique({
         where: { id: invoiceId },
         select: {
@@ -7510,20 +7552,31 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
         },
       });
       if (!invoice) throw new HttpError(404, 'Invoice not found');
+      if (String(invoice.status ?? '').toLowerCase() === 'voided') {
+        throw new HttpError(409, 'This invoice is voided and cannot accept payments.');
+      }
 
-      const totalPaidAfter = money(invoice.paidAmount).plus(amount);
-      if (totalPaidAfter.gt(invoice.totalAmount)) {
-        throw new HttpError(400, `Payment exceeds remaining balance (can pay at most ${round2(Number(invoice.totalAmount) - Number(invoice.paidAmount))}).`);
+      // Sum active payments under the invoice lock rather than trusting the
+      // denormalised paidAmount, which can lag behind concurrent writes.
+      const paidRows = await tx.$queryRaw<Array<{ total: string | number }>>(
+        Prisma.sql`SELECT COALESCE(SUM(amount), 0) AS total FROM "Payment" WHERE "invoiceId" = ${invoiceId} AND (status IS NULL OR status = 'active')`,
+      );
+      const activePaid = money(paidRows[0]?.total ?? 0);
+      const remaining = money(invoice.totalAmount).minus(activePaid);
+      if (amount.gt(remaining)) {
+        throw new HttpError(
+          400,
+          `Payment exceeds remaining balance (can pay at most ${round2(Math.max(0, remaining.toNumber()))}).`,
+        );
       }
 
       const academicYear = invoice.academicYear ?? academicYearForDate(new Date());
       const { paymentNo } = await nextPaymentNumber(tx, academicYear);
-      const paymentDate = date ? new Date(date) : new Date();
 
       const payment = await tx.payment.create({
         data: {
           invoiceId,
-          amount: money(amount).toDecimalPlaces(2),
+          amount,
           method: methodNormalized,
           transactionRef,
           receivedBy,
@@ -7570,7 +7623,7 @@ await recalcInvoiceTx(tx, invoiceId);
           data: {
             type: 'income',
             category: invoice.type === 'admission' ? 'admission_fee' : 'fee_collection',
-            amount: money(amount).toDecimalPlaces(2),
+            amount,
             referenceInvoice: invoiceId,
             paymentId: payment.id,
             studentId: invoice.studentId,
@@ -7586,8 +7639,8 @@ await recalcInvoiceTx(tx, invoiceId);
         entity: 'Payment',
         entityId: paymentNo ?? payment.id,
         actor: receivedBy ?? (req as any).user?.email ?? (req as any).user?.name,
-        reason: `Payment of ${amount} on invoice ${invoiceId}`,
-        meta: { invoiceId, amount, method: methodNormalized },
+        reason: `Payment of ${amount.toNumber()} on invoice ${invoiceId}`,
+        meta: { invoiceId, amount: amount.toNumber(), method: methodNormalized },
       });
 
       return payment;
@@ -7599,8 +7652,15 @@ await recalcInvoiceTx(tx, invoiceId);
       return res.status(error.status).json({ error: error.message });
     }
     if (error?.code === 'P2002' && idempotencyKey) {
+      // Lost the race against a concurrent request with the same key: return the
+      // winner only if it is the same payment, otherwise report the conflict.
       const existing = await prisma.payment.findUnique({ where: { idempotencyKey } });
-      if (existing) return res.json(existing);
+      if (existing) {
+        if (!idempotencyMatches(existing)) {
+          return res.status(409).json({ error: idempotencyConflictMessage });
+        }
+        return res.json(existing);
+      }
     }
     console.error('Payment error:', error);
     res.status(500).json({ error: 'Payment failed' });
@@ -7625,13 +7685,23 @@ const reversePayment = async (
   opts: { reason: string; actor?: string; mode: 'void' | 'refund' },
 ) => {
   return prisma.$transaction(async (tx) => {
+    // Read the invoice id first, take the invoice row lock, then re-read the
+    // payment. Checking the payment status before the lock let two concurrent
+    // void/refund calls both see "active" and both proceed (duplicate audit,
+    // and a void racing a refund on the same receipt).
+    const located = await tx.payment.findUnique({
+      where: { id: paymentId },
+      select: { invoiceId: true },
+    });
+    if (!located) throw new HttpError(404, 'Payment not found');
+
+    await lockInvoice(tx, located.invoiceId);
+
     const payment = await tx.payment.findUnique({ where: { id: paymentId } });
     if (!payment) throw new HttpError(404, 'Payment not found');
     if (isVoided(payment)) {
       throw new HttpError(400, `Payment already ${payment.status === 'refunded' ? 'refunded' : 'voided'}`);
     }
-
-    await lockInvoice(tx, payment.invoiceId);
 
     const reversedAt = new Date();
     const updatedPayment = await tx.payment.update({
@@ -7739,8 +7809,11 @@ app.get('/invoices', authMiddleware, authMiddleware, checkRole(['Admin']), async
   const limitNum = Math.min(100, Math.max(1, parseInt(String(limit)) || 20));
   const skip = (pageNum - 1) * limitNum;
 
-  const where: any = {};
+  const where: any = { status: { not: 'voided' } };
   if (studentId) where.studentId = String(studentId);
+  if (String(req.query.includeVoided ?? '').toLowerCase() === 'true') {
+    delete where.status;
+  }
 
   const [invoices, total] = await Promise.all([
     prisma.invoice.findMany({
@@ -7806,115 +7879,9 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
   res.json(invoice);
 });
 
-// Create simple invoice (generic fee record) with optional immediate payment
-app.post('/invoices/simple', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
-  const schema = z.object({
-    studentId: z.string(),
-    type: z.string().default('fee'),
-    totalAmount: z.number().positive().optional(),
-    items: z.array(z.object({ name: z.string(), amount: z.number().positive() })).min(1),
-    initialPayment: z.number().min(0).optional().default(0),
-    method: z.string().optional().default('cash'),
-    billingMonth: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'billingMonth must be YYYY-MM format').optional(),
-    academicYear: z.string().optional(),
-    date: z.string().optional(),
-    dueDate: z.string().optional(),
-    receivedBy: z.string().optional(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-  const { studentId, type, items, initialPayment, method, billingMonth, academicYear, date, dueDate, receivedBy } = parsed.data;
-
-  if (String(type).toLowerCase() === 'tuition') {
-    return res.status(410).json({
-      error: 'Legacy tuition invoices are retired. Add a TUITION fee record or generate the TUITION category via /fees instead.',
-    });
-  }
-
-  try {
-    const explicitAcademicYear = normalizeAcademicYear(academicYear);
-    if (academicYear && !explicitAcademicYear) {
-      throw new HttpError(400, `Invalid academicYear "${academicYear}". Use format like "2026-27" or "2026".`);
-    }
-
-    const result = await prisma.$transaction(async (tx) => {
-      // totalAmount is ALWAYS derived from items server-side — never trusted from the client.
-      const computedTotal = items.reduce((s, i) => s.plus(money(i.amount)), money(0));
-      if (computedTotal.lte(0)) throw new HttpError(400, 'Invoice total must be positive');
-
-      const acYear = explicitAcademicYear ?? (billingMonth ? academicYearForMonth(Number(billingMonth.substring(0, 4)), Number(billingMonth.substring(5))) : academicYearForDate(date ? new Date(date) : new Date()));
-
-      const invoiceDate = date ? new Date(date) : new Date();
-      const { invoiceNo } = await nextInvoiceNumber(tx, acYear);
-
-      const invoice = await tx.invoice.create({
-        data: {
-          studentId,
-          type,
-          totalAmount: roundMoney(computedTotal),
-          status: 'unpaid',
-          billingMonth: billingMonth ?? null,
-          academicYear: acYear,
-          invoiceNo,
-          dueDate: dueDate ? new Date(dueDate) : null,
-          createdAt: invoiceDate,
-          items: {
-            create: items.map(i => ({ name: i.name, amount: roundMoney(i.amount) }))
-          }
-        },
-        include: { items: true, payments: true }
-      });
-
-      // Never accept an initial payment larger than the invoice itself.
-      const capped = Math.min(initialPayment, Number(computedTotal));
-
-      if (capped > 0) {
-        const methodNormalized = (PAYMENT_METHODS as readonly string[]).includes(method) ? method : 'cash';
-        const { paymentNo } = await nextPaymentNumber(tx, acYear);
-        await tx.payment.create({
-          data: {
-            invoiceId: invoice.id,
-            amount: money(capped).toDecimalPlaces(2),
-            method: methodNormalized,
-            receivedBy,
-            paymentNo,
-            date: invoiceDate,
-          }
-        });
-        await recalcInvoiceTx(tx, invoice.id);
-        await tx.ledgerEntry.create({
-          data: {
-            type: 'income',
-            category: type === 'admission' ? 'admission_fee' : 'fee_collection',
-            amount: money(capped).toDecimalPlaces(2),
-            referenceInvoice: invoice.id,
-            paymentId: (await tx.payment.findFirst({ where: { invoiceId: invoice.id }, select: { id: true } }))?.id ?? null,
-            studentId,
-            date: invoiceDate,
-          }
-        });
-      }
-
-      await logAudit(tx, {
-        action: 'invoice.create',
-        entity: 'Invoice',
-        entityId: invoiceNo,
-        actor: receivedBy ?? (req as any).user?.email ?? (req as any).user?.name,
-        reason: capped > 0
-          ? `Invoice created with initial payment ${capped}`
-          : 'Invoice created',
-        meta: { studentId, type, amount: Number(computedTotal), initialPayment: capped },
-      });
-
-      return await tx.invoice.findUnique({ where: { id: invoice.id }, include: { items: true, payments: true } });
-    }, MONEY_TX_OPTIONS);
-    res.status(201).json(result);
-  } catch (e: any) {
-    if (e instanceof HttpError) return res.status(e.status).json({ error: e.message });
-    console.error('Create simple invoice error:', e);
-    res.status(500).json({ error: 'Failed to create invoice' });
-  }
-});
+// Legacy POST /invoices/simple was retired through the staged deprecation
+// (headers/logging -> read-only -> removal) and has been removed. Use
+// /fees/records + POST /payments (Idempotency-Key required).
 
 app.get('/invoices/:id', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { id } = req.params;
@@ -8395,6 +8362,7 @@ app.get('/finance/reports/fees', authMiddleware, authMiddleware, checkRole(['Adm
       balance: due,
       feeState: getFeeState(due, inv.dueDate),
       status: inv.status,
+      voided: String(inv.status ?? '').toLowerCase() === 'voided',
       date: inv.createdAt
     };
   });
@@ -8409,9 +8377,14 @@ app.get('/finance/reports/fees', authMiddleware, authMiddleware, checkRole(['Adm
 app.get('/finance/fees/summary', authMiddleware, authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
   try {
     const today = new Date();
-    const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const startMonth = new Date(today.getFullYear(), today.getMonth(), 1);
-    const endMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1);
+    // Bucket collections by Dhaka calendar day/month, not the host's local time.
+    // Asia/Dhaka is UTC+6 year-round, so a Dhaka month starts 6 hours before UTC midnight.
+    const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+    const todayKey = dhakaDateKey(today);
+    const { year: todayYear, month: todayMonth } = dhakaDateParts(today);
+    const monthKey = billingMonthStr(todayYear, todayMonth);
+    const startMonth = new Date(Date.UTC(todayYear, todayMonth - 1, 1) - DHAKA_OFFSET_MS);
+    const endMonth = new Date(Date.UTC(todayYear, todayMonth, 1) - DHAKA_OFFSET_MS);
 
     const [invoices, payments] = await Promise.all([
       prisma.invoice.findMany({ include: { payments: true } }),
@@ -8425,6 +8398,8 @@ app.get('/finance/fees/summary', authMiddleware, authMiddleware, checkRole(['Adm
     let collectedThisMonth = money(0);
 
     for (const inv of invoices) {
+      // Voided records/invoices stay in reports for audit but are excluded from balances.
+      if (String(inv.status ?? '').toLowerCase() === 'voided') continue;
       const balance = invoiceBalance(inv, inv.payments);
       if (balance.lte(0)) continue;
       totalOutstanding = totalOutstanding.plus(balance);
@@ -8435,9 +8410,9 @@ app.get('/finance/fees/summary', authMiddleware, authMiddleware, checkRole(['Adm
 
     for (const p of payments) {
       if (isVoided(p)) continue;
-      const endOfToday = new Date(startToday.getTime() + 24 * 60 * 60 * 1000);
-      if (p.date >= startMonth && p.date < endMonth) collectedThisMonth = collectedThisMonth.plus(p.amount);
-      if (p.date >= startToday && p.date < endOfToday) collectedToday = collectedToday.plus(p.amount);
+      const pKey = dhakaDateKey(new Date(p.date));
+      if (pKey.slice(0, 7) === monthKey) collectedThisMonth = collectedThisMonth.plus(p.amount);
+      if (pKey === todayKey) collectedToday = collectedToday.plus(p.amount);
     }
 
     res.json({
@@ -10824,7 +10799,7 @@ app.get('/student/dashboard', authMiddleware, authMiddleware, checkRole(['Studen
     const next30 = new Date();
     next30.setDate(next30.getDate() + 30);
 
-    const [attendance, results, fees, classRecord, allSchedules, subjects, institute, invoices] = await Promise.all([
+    const [attendance, results, classRecord, allSchedules, subjects, institute, invoices] = await Promise.all([
       prisma.attendance.findMany({ where: { studentId: student.id } }),
       prisma.result.findMany({
         where: { studentId: student.id, exam: { status: 'Published' } },
@@ -10832,7 +10807,6 @@ app.get('/student/dashboard', authMiddleware, authMiddleware, checkRole(['Studen
         orderBy: { createdAt: 'desc' },
         take: 10,
       }),
-      prisma.studentFee.findMany({ where: { studentId: student.id } }),
       prisma.schoolClass.findFirst({ where: { name: student.class, section: student.section } }),
       prisma.examSchedule.findMany({
         include: { exam: true, subject: true },
@@ -10840,7 +10814,7 @@ app.get('/student/dashboard', authMiddleware, authMiddleware, checkRole(['Studen
       }),
       prisma.subject.findMany(),
       prisma.institute.findFirst(),
-      prisma.invoice.findMany({ where: { studentId: student.id }, include: { payments: true } }),
+      prisma.invoice.findMany({ where: { studentId: student.id, status: { not: 'voided' } }, include: { payments: true } }),
     ]);
     const subjectName = (id: string) => subjects.find((s) => s.id === id)?.name || 'Subject';
 
@@ -10860,16 +10834,12 @@ app.get('/student/dashboard', authMiddleware, authMiddleware, checkRole(['Studen
     const total = attendance.length;
     const attendancePct = total ? Math.round((present / total) * 100) : 0;
 
-    // Canonical fee totals: Invoice (tuition billing, paid = sum of payments) + legacy StudentFee
+    // Canonical fee totals: Invoice + non-voided payments only. Legacy StudentFee
+    // is no longer read by balances (retired in the staged deprecation).
     const invoiceTotal = invoices.reduce((s, inv) => s + Number(inv.totalAmount), 0);
-    const invoicePaid = invoices.reduce((s, inv) => {
-      const paySum = inv.payments.reduce((a: number, p: any) => a + Number(p.amount), 0);
-      return s + (paySum || Number((inv as any).paidAmount || 0));
-    }, 0);
-    const feeTotal = fees.reduce((s, f) => s + (Number(f.amount) - Number(f.discount || 0)), 0);
-    const feePaid = fees.filter((f) => f.status === 'Paid').reduce((s, f) => s + (Number(f.amount) - Number(f.discount || 0)), 0);
-    const totalFee = invoiceTotal + feeTotal;
-    const paid = invoicePaid + feePaid;
+    const invoicePaid = invoices.reduce((s, inv) => s + netPaid(inv.payments).toNumber(), 0);
+    const totalFee = invoiceTotal;
+    const paid = invoicePaid;
     const due = totalFee - paid;
 
     const upcomingExams = schedules
@@ -11158,8 +11128,9 @@ app.get('/student/fees', authMiddleware, authMiddleware, checkRole(['Student']),
     }
 
     // Single source of truth: invoices + their (non-voided) payments.
+    // Voided fee records/invoices are archived history and excluded from student balances.
     const invoices = await prisma.invoice.findMany({
-      where: { studentId: student.id },
+      where: { studentId: student.id, status: { not: 'voided' } },
       include: { payments: true },
       orderBy: { createdAt: 'desc' },
     });

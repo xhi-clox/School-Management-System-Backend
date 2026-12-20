@@ -103,6 +103,9 @@ model Student {
   // Admission tracking (New Fee System)
   admissionStatus       String              @default("pending") // "pending" | "completed" | "exempted"
   admissionFeeRecordId  String?             // Link to admission FeeRecord once created
+  // Admission-month handling for monthly recurring fees:
+  // "prorate" (days remaining, default) | "full" (charge the full month) | "next_month" (start billing next month)
+  admissionProrationMode String             @default("prorate")
   
   fees            StudentFee[]
   attendance      Attendance[]
@@ -212,7 +215,7 @@ model Invoice {
   type         String // 'admission', 'tuition', etc.
   totalAmount  Decimal
   paidAmount   Decimal   @default(0)
-  status       String // 'unpaid', 'partial', 'paid'
+  status       String // 'unpaid', 'partial', 'paid', 'voided'
   dueDate      DateTime?
   billingMonth String? // 'YYYY-MM', or 'YYYY-ADM' for an admission fee
   academicYear String? // '2026-27'
@@ -469,6 +472,14 @@ model Staff {
   salaries    StaffSalary[]
 }
 
+/**
+ * Legacy StudentFee (retained for audit/export only).
+ *
+ * The legacy CRUD/payment API was removed after the staged deprecation. No
+ * runtime code reads or writes this table anymore; it is NOT dropped so old
+ * financial history stays available for audits (snapshot in _backups). New
+ * billing goes through FeeRecord + bridged Invoice.
+ */
 model StudentFee {
   id        String   @id @default(cuid())
   studentId String
@@ -1059,6 +1070,8 @@ model FeeCategory {
   isRecurring     Boolean  @default(true) // Recurring (monthly, annual) vs. One-time
   frequency       String   @default("monthly") // "monthly", "annual", "term", "once"
   isGeneratable   Boolean  @default(true) // Can be bulk-generated via /fees/generate
+  // Prorate the admission month for monthly fees (default on for monthly, off for one-time/annual/term)
+  prorateOnAdmission Boolean @default(false)
   
   // Status
   isActive        Boolean  @default(true)
@@ -1118,11 +1131,21 @@ model FeeRecord {
   // Metadata
   notes           String?
   source          String    @default("manual") // "manual" | "bulk_generation" | "package"
-  status          String    @default("due") // "due" | "partial" | "paid"
+  /** How the amount was chosen: "manual" (ad-hoc entry) | "override" (standing/period override) | "default" (class assignment + policy) */
+  amountSource    String    @default("manual")
+  /** Set to "<studentId>:<categoryId>" for one-time categories; a partial unique index enforces one charge per student/category. */
+  oneTimeKey      String?
+  status          String    @default("due") // "due" | "partial" | "paid" | "waived" | "cancelled" | "voided"
   
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
-  
+
+  // Void/archive metadata (Phase 6). Financial records are never hard-deleted;
+  // voiding keeps the row, its invoice and payment history for audits.
+  voidedAt        DateTime?
+  voidedBy        String?
+  voidReason      String?
+
   // Relations
   student         Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
   category        FeeCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
@@ -1135,13 +1158,17 @@ model FeeRecord {
   overrideId      String?
   // Immutable snapshot of why this record's amount differs from the assignment.
   overrideReason  String?
-  
-  @@unique([studentId, categoryId, billingPeriod]) // CRITICAL: Prevent duplicates
+
+  // Uniqueness is enforced by partial unique indexes in the database so voided
+  // records do not block re-billing:
+  //   FeeRecord_studentId_categoryId_billingPeriod_key (WHERE status <> 'voided')
+  //   FeeRecord_oneTimeKey_key (WHERE oneTimeKey IS NOT NULL AND status <> 'voided')
   @@index([studentId])
   @@index([categoryId])
   @@index([billingPeriod])
   @@index([status])
   @@index([source])
+  @@index([amountSource])
   @@index([createdAt])
 }
 

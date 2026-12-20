@@ -9,7 +9,9 @@ import { buildGenerationPreview, runGeneration } from './generation';
 import {
   createFeeRecord,
   updateFeeRecord,
-  deleteFeeRecord,
+  voidFeeRecord,
+  previewBulkFeeRecords,
+  billingPeriodStartDate,
   FeeError,
   assertBillingPeriod,
 } from './records';
@@ -33,7 +35,14 @@ const createFeeCategorySchema = z.object({
   frequency: z.enum(['monthly', 'annual', 'term', 'once']).default('monthly'),
   isGeneratable: z.boolean().default(true),
   isActive: z.boolean().default(true),
+  /** Prorate the admission month. Defaults on for monthly, off for other frequencies. */
+  prorateOnAdmission: z.boolean().optional(),
 });
+
+function actorFromRequest(req: Request): string | null {
+  const user = (req as any).user;
+  return user?.email ?? user?.id ?? null;
+}
 
 const createFeeAssignmentSchema = z.object({
   categoryId: z.string().min(1),
@@ -42,21 +51,55 @@ const createFeeAssignmentSchema = z.object({
   isActive: z.boolean().default(true),
 });
 
-const createFeeRecordSchema = z.object({
+/** Optional money input (> 0). Rejects non-numeric text up front instead of 500ing. */
+const optionalPositiveMoney = z
+  .union([z.string(), z.number()])
+  .optional()
+  .transform((v, ctx) => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = typeof v === 'number' ? v : Number(String(v).trim());
+    if (!Number.isFinite(n)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Must be a valid number.' });
+      return z.NEVER;
+    }
+    if (n <= 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Must be greater than 0.' });
+      return z.NEVER;
+    }
+    return money(n);
+  });
+
+/** Validates the discount pair consistently for every manual write path. */
+function refineDiscount<T extends z.ZodTypeAny>(schema: T) {
+  return schema.superRefine((data: any, ctx) => {
+    if (data.discountType && data.discountValue == null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['discountValue'],
+        message: 'discountValue is required when discountType is set.',
+      });
+    }
+    if (data.discountType === 'percentage' && data.discountValue != null && data.discountValue.gt(100)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['discountValue'],
+        message: 'A percentage discount cannot exceed 100.',
+      });
+    }
+  });
+}
+
+const createFeeRecordSchema = refineDiscount(z.object({
   studentId: z.string().min(1),
   categoryId: z.string().min(1),
   billingPeriod: billingPeriodSchema,
-  amount: z
-    .union([z.string(), z.number()])
-    .optional()
-    .transform((v) => (v === undefined || v === null || v === '' ? undefined : money(v))),
+  amount: optionalPositiveMoney,
   discountType: z.enum(['percentage', 'fixed']).optional(),
-  discountValue: z
-    .union([z.string(), z.number()])
-    .optional()
-    .transform((v) => (v === undefined || v === null || v === '' ? undefined : money(v))),
+  discountValue: optionalPositiveMoney,
   notes: z.string().optional(),
-});
+  /** Set false to opt out of automatic admission-month proration. */
+  prorate: z.boolean().optional(),
+}));
 
 const generateFeesSchema = z.object({
   categoryId: z.string().min(1),
@@ -70,21 +113,17 @@ const generateFeesSchema = z.object({
  * five months of unpaid tuition + library fees in a single request.
  * Override amount and discount (when supplied) apply to every combination.
  */
-const bulkCreateFeeRecordsSchema = z.object({
+const bulkCreateFeeRecordsSchema = refineDiscount(z.object({
   studentId: z.string().min(1),
   categoryIds: z.array(z.string().min(1)).min(1).max(10),
   billingPeriods: z.array(billingPeriodSchema).min(1).max(24),
-  amount: z
-    .union([z.string(), z.number()])
-    .optional()
-    .transform((v) => (v === undefined || v === null || v === '' ? undefined : money(v))),
+  amount: optionalPositiveMoney,
   discountType: z.enum(['percentage', 'fixed']).optional(),
-  discountValue: z
-    .union([z.string(), z.number()])
-    .optional()
-    .transform((v) => (v === undefined || v === null || v === '' ? undefined : money(v))),
+  discountValue: optionalPositiveMoney,
   notes: z.string().optional(),
-});
+  /** Set false to opt out of automatic admission-month proration. */
+  prorate: z.boolean().optional(),
+}));
 
 /** Single error shape for the whole router. */
 function sendError(res: Response, error: any) {
@@ -115,6 +154,13 @@ function sendError(res: Response, error: any) {
 router.post('/categories', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const data = createFeeCategorySchema.parse(req.body);
+    // Default on for monthly recurring categories, explicitly off for others.
+    const prorateOnAdmission = data.prorateOnAdmission ?? data.frequency === 'monthly';
+    if (prorateOnAdmission && data.frequency !== 'monthly') {
+      return res.status(400).json({
+        error: 'Admission-month proration is only available for monthly categories. One-time, annual and term fees are charged in full.',
+      });
+    }
 
     // Check for duplicate code
     const existing = await prisma.feeCategory.findUnique({
@@ -129,7 +175,7 @@ router.post('/categories', authMiddleware, checkRole(['Admin']), async (req: Req
     }
 
     const category = await prisma.feeCategory.create({
-      data,
+      data: { ...data, prorateOnAdmission },
     });
 
     res.status(201).json(category);
@@ -205,10 +251,61 @@ router.get('/categories/:id', authMiddleware, checkRole(['Admin']), async (req: 
 router.put('/categories/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const updates = createFeeCategorySchema.partial().parse(req.body);
+    const existing = await prisma.feeCategory.findUnique({ where: { id: req.params.id } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Category not found' });
+    }
 
-    const category = await prisma.feeCategory.update({
-      where: { id: req.params.id },
-      data: updates,
+    const effectiveFrequency = updates.frequency ?? existing.frequency;
+    let prorateOnAdmission: boolean;
+    if (updates.prorateOnAdmission !== undefined) {
+      prorateOnAdmission = updates.prorateOnAdmission;
+    } else if (effectiveFrequency !== 'monthly') {
+      prorateOnAdmission = false;
+    } else if (existing.frequency !== 'monthly') {
+      prorateOnAdmission = true;
+    } else {
+      prorateOnAdmission = existing.prorateOnAdmission;
+    }
+    if (prorateOnAdmission && effectiveFrequency !== 'monthly') {
+      return res.status(400).json({
+        error: 'Admission-month proration is only available for monthly categories. One-time, annual and term fees are charged in full.',
+      });
+    }
+
+    // Switching a category to one-time needs a unique (student, category) pair.
+    // Pre-check so the partial unique index cannot fail halfway, then backfill
+    // the one-time key for existing rows.
+    const switchingToOneTime = effectiveFrequency === 'once' && existing.frequency !== 'once';
+    if (switchingToOneTime) {
+      const duplicate = await prisma.$queryRaw<Array<{ studentId: string; count: number }>>`
+        SELECT "studentId", COUNT(*)::int AS count
+        FROM "FeeRecord"
+        WHERE "categoryId" = ${existing.id}
+        GROUP BY "studentId"
+        HAVING COUNT(*) > 1
+        LIMIT 1
+      `;
+      if (duplicate.length > 0) {
+        return res.status(400).json({
+          error: 'Cannot switch this category to one-time: at least one student already has multiple records for it. Resolve those records first.',
+        });
+      }
+    }
+
+    const category = await prisma.$transaction(async (tx) => {
+      const updated = await tx.feeCategory.update({
+        where: { id: req.params.id },
+        data: { ...updates, prorateOnAdmission },
+      });
+      if (switchingToOneTime) {
+        await tx.$executeRaw`
+          UPDATE "FeeRecord"
+          SET "oneTimeKey" = "studentId" || ':' || "categoryId"
+          WHERE "categoryId" = ${existing.id}
+        `;
+      }
+      return updated;
     });
 
     res.json(category);
@@ -369,7 +466,7 @@ router.post('/generate', authMiddleware, checkRole(['Admin']), async (req: Reque
       return res.json({ mode: 'preview', preview });
     }
 
-    const result = await runGeneration(prisma, input);
+    const result = await runGeneration(prisma, input, actorFromRequest(req));
     return res.json({ mode: 'executed', result });
   } catch (error: any) {
     return sendError(res, error);
@@ -393,6 +490,8 @@ router.post('/records', authMiddleware, checkRole(['Admin']), async (req: Reques
       discountType: input.discountType ?? null,
       discountValue: input.discountValue ?? null,
       notes: input.notes ?? null,
+      prorate: input.prorate,
+      actor: actorFromRequest(req),
     });
 
     return res.status(201).json({ record, resolution });
@@ -433,6 +532,8 @@ router.post('/records/bulk', authMiddleware, checkRole(['Admin']), async (req: R
             discountType: input.discountType ?? null,
             discountValue: input.discountValue ?? null,
             notes: input.notes ?? null,
+            prorate: input.prorate,
+            actor: actorFromRequest(req),
           });
           created.push({ categoryId, billingPeriod, record, resolution });
           totalAmount += Number(record.amount);
@@ -451,6 +552,37 @@ router.post('/records/bulk', authMiddleware, checkRole(['Admin']), async (req: R
     }
 
     return res.status(201).json({ created, skipped, failed, totalAmount });
+  } catch (error: any) {
+    return sendError(res, error);
+  }
+});
+
+/**
+ * POST /fees/records/bulk/preview
+ * Dry-run for the bulk create above using the exact same engine rules. Returns
+ * per-combination outcome (create/duplicate/error) plus the authoritative
+ * charge and total, without writing anything.
+ */
+router.post('/records/bulk/preview', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  try {
+    const input = bulkCreateFeeRecordsSchema.parse(req.body);
+
+    const totalCombos = input.categoryIds.length * input.billingPeriods.length;
+    if (totalCombos > 100) {
+      return res.status(400).json({ error: 'Too many records requested (max 100 per submission).' });
+    }
+
+    const preview = await previewBulkFeeRecords(prisma, {
+      studentId: input.studentId,
+      categoryIds: input.categoryIds,
+      billingPeriods: input.billingPeriods,
+      amount: input.amount ?? null,
+      discountType: input.discountType ?? null,
+      discountValue: input.discountValue ?? null,
+      prorate: input.prorate,
+    });
+
+    return res.json(preview);
   } catch (error: any) {
     return sendError(res, error);
   }
@@ -555,11 +687,18 @@ router.get('/records/:id', authMiddleware, checkRole(['Admin']), async (req: Req
  */
 router.put('/records/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
-    const { notes, status } = req.body;
+    const { notes, status } = req.body ?? {};
 
-    const updates: any = {};
+    // Status is derived from real payments/voids. Writing it here used to let a
+    // record say "paid" while its invoice and the ledger still showed unpaid.
+    if (status !== undefined) {
+      return res.status(400).json({
+        error: 'Fee record status is derived from payments and cannot be edited directly. Record a payment or void/refund instead.',
+      });
+    }
+
+    const updates: { notes?: string | null } = {};
     if (notes !== undefined) updates.notes = notes;
-    if (status) updates.status = status;
 
     const record = await updateFeeRecord(prisma, req.params.id, updates);
 
@@ -570,16 +709,40 @@ router.put('/records/:id', authMiddleware, checkRole(['Admin']), async (req: Req
 });
 
 /**
- * DELETE /fees/records/:id
- * Delete a fee record (only if no payments)
+ * POST /fees/records/:id/void
+ * Archive (void) a fee record with a mandatory reason. Never hard-deletes:
+ * financial history stays visible in reports; voided records are excluded from
+ * balances and unique indexes ignore them so the charge can be re-billed.
  */
-router.delete('/records/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+router.post('/records/:id/void', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
-    await deleteFeeRecord(prisma, req.params.id);
-    res.json({ message: 'Fee record deleted' });
+    const parsed = z
+      .object({ reason: z.string().optional(), actor: z.string().optional() })
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ error: parsed.error.flatten() });
+    }
+    const actor = actorFromRequest(req) ?? parsed.data.actor?.trim() ?? null;
+    const result = await voidFeeRecord(prisma, req.params.id, {
+      reason: parsed.data.reason ?? '',
+      actor,
+    });
+    res.json(result);
   } catch (error: any) {
     return sendError(res, error);
   }
+});
+
+/**
+ * DELETE /fees/records/:id
+ * Retired: fee records are financial history and must never be hard-deleted.
+ * Use POST /fees/records/:id/void with a reason instead.
+ */
+router.delete('/records/:id', authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
+  return res.status(405).json({
+    error:
+      'Fee records are archived, not deleted. Void the record with a reason via POST /fees/records/:id/void.',
+  });
 });
 
 /**
@@ -622,8 +785,34 @@ router.post(
         return res.status(400).json({ error: 'Category not found' });
       }
 
-const period = billingPeriod ? String(billingPeriod) : null;
+      const period = billingPeriod ? String(billingPeriod) : null;
       if (period) assertBillingPeriod(period);
+
+      // Parse validity bounds up front so a malformed date is a clear 400 rather
+      // than an Invalid Date reaching Prisma. `validTo: null` explicitly clears it;
+      // omitting it keeps the existing value on update.
+      const parseDateField = (value: any, field: string): Date => {
+        const d = value instanceof Date ? value : new Date(value);
+        if (Number.isNaN(d.getTime())) throw new FeeError(400, `${field} must be a valid date.`);
+        return d;
+      };
+      const requestedValidFrom =
+        validFrom !== undefined && validFrom !== null && validFrom !== ''
+          ? parseDateField(validFrom, 'validFrom')
+          : undefined;
+      const validToProvided = validTo !== undefined;
+      const requestedValidTo: Date | null =
+        validTo !== undefined && validTo !== null && validTo !== ''
+          ? parseDateField(validTo, 'validTo')
+          : null;
+      if (
+        requestedValidFrom &&
+        requestedValidTo &&
+        requestedValidFrom.getTime() > requestedValidTo.getTime()
+      ) {
+        return res.status(400).json({ error: 'validFrom cannot be after validTo.' });
+      }
+
       if (overrideReason === undefined || overrideReason === null || overrideReason === '') {
         return res.status(400).json({ error: 'An override reason is required for audit purposes.' });
       }
@@ -664,45 +853,68 @@ const period = billingPeriod ? String(billingPeriod) : null;
         return res.status(400).json({ error: 'A percentage discount cannot exceed 100.' });
       }
 
-      // NULL billingPeriod rows are standing overrides; PostgreSQL composite unique
-      // indexes treat NULLs as distinct, so dedupe them here in the service layer.
-      const existing = await prisma.studentFeeOverride.findFirst({
-        where: {
-          studentId,
-          categoryId,
-          billingPeriod: period,
-          ...(period ? {} : { billingPeriod: null }),
-        },
-      });
+      // Standing overrides have billingPeriod NULL, and PostgreSQL treats NULLs as
+      // distinct in unique indexes. Serialise create/update for this
+      // (student, category, period) with a transaction-scoped advisory lock so two
+      // concurrent saves cannot both miss the existing row and insert duplicates.
+      const lockKey = `student-fee-override:${studentId}:${categoryId}:${period ?? 'standing'}`;
+      const { saved, wasUpdate } = await prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
 
-      const payload = {
-        overrideAmount: amountValue,
-        overrideDiscount: discountValue,
-        discountType: discountKind,
-        isWaiver,
-        overrideReason: String(overrideReason),
-        validFrom: validFrom ? new Date(validFrom) : new Date(),
-        validTo: validTo ? new Date(validTo) : null,
-      };
-
-      const override = existing
-        ? await prisma.studentFeeOverride.update({
-            where: { id: existing.id },
-            data: { ...payload, updatedAt: new Date() },
-            include: { student: true, category: true },
-          })
-        : await prisma.studentFeeOverride.create({
-            data: {
-              studentId,
-              categoryId,
-              billingPeriod: period,
-              ...payload,
-              approvedBy: (req as any).user?.id ?? null,
-            },
-            include: { student: true, category: true },
+          const existing = await tx.studentFeeOverride.findFirst({
+            where: { studentId, categoryId, billingPeriod: period },
+            orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
           });
 
-      return res.status(existing ? 200 : 201).json(override);
+          // Default start date when none is supplied: keep the existing value on
+          // update; for a new period-scoped override use the start of that Dhaka
+          // billing period (so charging that month uses it even if saved later);
+          // for a new standing override start now.
+          const effectiveValidFrom: Date =
+            requestedValidFrom ??
+            existing?.validFrom ??
+            (period ? billingPeriodStartDate(period) : null) ??
+            new Date();
+          const effectiveValidTo: Date | null = validToProvided
+            ? requestedValidTo
+            : (existing?.validTo ?? null);
+          if (effectiveValidTo && effectiveValidFrom.getTime() > effectiveValidTo.getTime()) {
+            throw new FeeError(400, 'validFrom cannot be after validTo.');
+          }
+
+          const payload = {
+            overrideAmount: amountValue,
+            overrideDiscount: discountValue,
+            discountType: discountKind,
+            isWaiver,
+            overrideReason: String(overrideReason),
+            validFrom: effectiveValidFrom,
+            validTo: effectiveValidTo,
+          };
+
+          const row = existing
+            ? await tx.studentFeeOverride.update({
+                where: { id: existing.id },
+                data: { ...payload, updatedAt: new Date() },
+                include: { student: true, category: true },
+              })
+            : await tx.studentFeeOverride.create({
+                data: {
+                  studentId,
+                  categoryId,
+                  billingPeriod: period,
+                  ...payload,
+                  approvedBy: (req as any).user?.id ?? null,
+                },
+                include: { student: true, category: true },
+              });
+          return { saved: row, wasUpdate: !!existing };
+        },
+        { timeout: 30000, maxWait: 15000 },
+      );
+
+      return res.status(wasUpdate ? 200 : 201).json(saved);
     } catch (error: any) {
       return sendError(res, error);
     }

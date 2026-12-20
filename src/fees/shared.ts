@@ -8,6 +8,19 @@ export const toNumber = (v: any): number => money(v).toNumber();
 
 export const PAYMENT_METHODS = ['cash', 'bank_transfer', 'bkash', 'nagad', 'card', 'cheque'] as const;
 
+/**
+ * Canonicalise a payment method. Accepts case/space/hyphen variants and the
+ * legacy `bank` alias (used by older UI code) as `bank_transfer`. Returns null
+ * for anything unsupported so callers can reject it instead of silently
+ * recording it as cash.
+ */
+export function normalizePaymentMethod(method: unknown): string | null {
+  if (typeof method !== 'string') return null;
+  const raw = method.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const canonical = raw === 'bank' ? 'bank_transfer' : raw;
+  return (PAYMENT_METHODS as readonly string[]).includes(canonical) ? canonical : null;
+}
+
 export const DHAKA_TIME_ZONE = 'Asia/Dhaka';
 
 /**
@@ -43,8 +56,14 @@ export const isVoided = (p: { status?: string | null }): boolean => {
 export const netPaid = (payments?: Array<{ amount: any }>): Prisma.Decimal =>
   (payments ?? []).filter((p: any) => !isVoided(p)).reduce((s, p) => s.plus(money(p.amount)), money(0));
 
-export const invoiceBalance = (inv: { totalAmount: any }, payments?: Array<{ amount: any }>): Prisma.Decimal =>
-  money(inv.totalAmount).minus(netPaid(payments));
+export const invoiceBalance = (
+  inv: { totalAmount: any; status?: string | null },
+  payments?: Array<{ amount: any }>,
+): Prisma.Decimal => {
+  // Voided invoices are retained for reports/audit but owe nothing.
+  if (String(inv.status ?? '').toLowerCase() === 'voided') return money(0);
+  return money(inv.totalAmount).minus(netPaid(payments));
+};
 
 /** Derived collection/aging state — NEVER persisted. status tells payment state, this tells aging. */
 export type FeeState = 'PAID' | 'DUE' | 'OVERDUE';
@@ -317,9 +336,17 @@ export const recalcInvoiceTx = async (tx: Tx, invoiceId: string) => {
   const total = money(rows[0]?.total ?? 0);
   const inv = await tx.invoice.findUnique({
     where: { id: invoiceId },
-    select: { totalAmount: true },
+    select: { totalAmount: true, status: true },
   });
-  const status = total.gte(money(inv?.totalAmount ?? 0)) ? 'paid' : total.gt(0) ? 'partial' : 'unpaid';
+  // A voided invoice stays voided; recalculation must never make it collectable again.
+  const status =
+    inv?.status === 'voided'
+      ? 'voided'
+      : total.gte(money(inv?.totalAmount ?? 0))
+        ? 'paid'
+        : total.gt(0)
+          ? 'partial'
+          : 'unpaid';
   return tx.invoice.update({
     where: { id: invoiceId },
     data: { paidAmount: total.toDecimalPlaces(2), status },

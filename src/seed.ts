@@ -11,7 +11,7 @@ async function main() {
     { name: 'Bob Smith', admissionNo: 'A1235', class: 'Grade 10', section: 'A', roll: 2, gender: 'Male', guardianPhone: '555-0102' },
     { name: 'Charlie Brown', admissionNo: 'A1236', class: 'Grade 10', section: 'B', roll: 1, gender: 'Male', guardianPhone: '555-0103' },
   ];
-  const students = await prisma.$transaction(
+  await prisma.$transaction(
     studentsData.map((s) => prisma.student.upsert({
       where: { admissionNo: s.admissionNo },
       update: {},
@@ -32,15 +32,8 @@ async function main() {
     }))
   );
 
-  // Seed fees
-  if (students.length) {
-    await prisma.studentFee.createMany({
-      data: [
-        { studentId: students[0].id, feeType: 'Tuition', amount: 500, discount: 50, status: 'Paid' },
-        { studentId: students[1].id, feeType: 'Tuition', amount: 500, discount: 0, status: 'Due' },
-      ],
-    });
-  }
+  // Legacy StudentFee seeding is retired: the table is archived/read-only and
+  // new billing is created through the category fee system (FeeRecord + Invoice).
 
   // Seed expenses
   await prisma.schoolExpense.createMany({
