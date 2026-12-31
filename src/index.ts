@@ -2535,7 +2535,7 @@ app.post('/exams/:id/weight', authMiddleware, checkRole(['Admin']), async (req: 
 app.get('/exams/:examId/attendance/classes', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const { examId } = req.params;
-    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true, startDate: true } });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
     // Get exam schedules for this exam grouped by class
@@ -2563,7 +2563,7 @@ app.get('/exams/:examId/attendance/classes', authMiddleware, checkRole(['Admin']
     });
     const records = await prisma.studentAcademicRecord.findMany({
       where: { studentId: { in: students.map((s) => s.id) } },
-      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
       orderBy: { createdAt: 'asc' },
     });
     const recordsByStudent = new Map<string, typeof records>();
@@ -2574,7 +2574,7 @@ app.get('/exams/:examId/attendance/classes', authMiddleware, checkRole(['Admin']
     }
     const enrolledSections = new Set(
       students.flatMap((student) => {
-        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear, exam.startDate);
         return enrollment ? [`${enrollment.class}||${enrollment.section ?? ''}`] : [];
       }),
     );
@@ -2597,7 +2597,7 @@ app.get('/exams/:examId/attendance', authMiddleware, checkRole(['Admin']), async
   try {
     const { examId } = req.params;
     const { subjectId, class: className, section, date } = req.query as any;
-    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true, startDate: true } });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
     // Get exam schedules for this exam (to know which subjects/dates)
@@ -2636,7 +2636,7 @@ app.get('/exams/:examId/attendance', authMiddleware, checkRole(['Admin']), async
     });
     const records = await prisma.studentAcademicRecord.findMany({
       where: { studentId: { in: currentStudents.map((s) => s.id) } },
-      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
       orderBy: { createdAt: 'asc' },
     });
     const recordsByStudent = new Map<string, typeof records>();
@@ -2647,7 +2647,7 @@ app.get('/exams/:examId/attendance', authMiddleware, checkRole(['Admin']), async
     }
     const students = currentStudents
       .map((student) => {
-        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear, exam.startDate);
         return enrollment
           ? { ...student, class: enrollment.class, section: enrollment.section ?? '', roll: enrollment.roll ?? student.roll }
           : null;
@@ -2719,7 +2719,7 @@ app.post('/exams/:examId/attendance/save', authMiddleware, checkRole(['Admin']),
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
     const records = parsed.data;
-    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true, startDate: true } });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
     const submittedIds = [...new Set(records.map((r) => r.studentId))];
@@ -2730,7 +2730,7 @@ app.post('/exams/:examId/attendance/save', authMiddleware, checkRole(['Admin']),
       }),
       prisma.studentAcademicRecord.findMany({
         where: { studentId: { in: submittedIds } },
-        select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+        select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
         orderBy: { createdAt: 'asc' },
       }),
     ]);
@@ -2744,7 +2744,7 @@ app.post('/exams/:examId/attendance/save', authMiddleware, checkRole(['Admin']),
       submittedStudents
         .filter((student) => {
           const studentRecords = recordsByStudent.get(student.id) ?? [];
-          const enrollment = enrollmentForAcademicYear(student, studentRecords, exam.academicYear);
+          const enrollment = enrollmentForAcademicYear(student, studentRecords, exam.academicYear, exam.startDate);
           const hasHistoricalEnrollment = studentRecords.some(
             (record) => normalizeAcademicYear(record.academicYear) === normalizeAcademicYear(exam.academicYear),
           );
@@ -2866,7 +2866,7 @@ app.get('/exams/:examId/attendance/report', authMiddleware, checkRole(['Admin'])
   try {
     const { examId } = req.params;
     const { class: className, section } = req.query as any;
-    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true, startDate: true } });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
     const currentStudents = await prisma.student.findMany({
@@ -2874,7 +2874,7 @@ app.get('/exams/:examId/attendance/report', authMiddleware, checkRole(['Admin'])
     });
     const records = await prisma.studentAcademicRecord.findMany({
       where: { studentId: { in: currentStudents.map((s) => s.id) } },
-      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
       orderBy: { createdAt: 'asc' },
     });
     const recordsByStudent = new Map<string, typeof records>();
@@ -2885,7 +2885,7 @@ app.get('/exams/:examId/attendance/report', authMiddleware, checkRole(['Admin'])
     }
     const students = currentStudents
       .map((student) => {
-        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear, exam.startDate);
         return enrollment
           ? { ...student, class: enrollment.class, section: enrollment.section ?? '', roll: enrollment.roll ?? student.roll }
           : null;
@@ -3190,7 +3190,7 @@ app.post('/results/bulk', authMiddleware, checkRole(['Admin', 'Teacher']), async
   });
   const academicRecords = await prisma.studentAcademicRecord.findMany({
     where: { studentId: { in: studentIdsInScope } },
-    select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+    select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
     orderBy: { createdAt: 'asc' },
   });
   const recordsByStudent = new Map<string, typeof academicRecords>();
@@ -3223,7 +3223,7 @@ app.post('/results/bulk', authMiddleware, checkRole(['Admin', 'Teacher']), async
   const studentMap = new Map<string, (typeof students)[number]>();
   const enrollmentFoundByStudent = new Map<string, boolean>();
   for (const s of students) {
-    const enrollment = enrollmentForAcademicYear(s, recordsByStudent.get(s.id) ?? [], exam.academicYear);
+    const enrollment = enrollmentForAcademicYear(s, recordsByStudent.get(s.id) ?? [], exam.academicYear, exam.startDate);
     enrollmentFoundByStudent.set(s.id, !!enrollment);
     studentMap.set(s.id, {
       ...s,
@@ -3635,7 +3635,7 @@ async function buildExamReport(examId: string) {
   ])];
   const academicRecords = await prisma.studentAcademicRecord.findMany({
     where: { studentId: { in: studentIds } },
-    select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+    select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
     orderBy: { createdAt: 'asc' },
   });
   const recordsByStudent = new Map<string, typeof academicRecords>();
@@ -3650,6 +3650,7 @@ async function buildExamReport(examId: string) {
       student,
       recordsByStudent.get(student.id) ?? [],
       exam.academicYear,
+      exam.startDate,
     );
     return enrollment
       ? { ...student, class: enrollment.class, section: enrollment.section ?? '', roll: enrollment.roll ?? student.roll }
@@ -4817,7 +4818,7 @@ app.get('/teacher/results/my', authMiddleware, checkRole(['Teacher']), async (re
 
     const examId = typeof req.query.examId === 'string' ? req.query.examId : '';
     const reportExam = examId
-      ? await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } })
+      ? await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true, startDate: true } })
       : null;
     if (examId && !reportExam) return res.status(404).json({ error: 'Exam not found' });
 
@@ -4883,7 +4884,7 @@ app.get('/teacher/results/my', authMiddleware, checkRole(['Teacher']), async (re
     const enrollmentRecords = currentStudents.length
       ? await prisma.studentAcademicRecord.findMany({
           where: { studentId: { in: currentStudents.map((s) => s.id) } },
-          select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+          select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
           orderBy: { createdAt: 'asc' },
         })
       : [];
@@ -4899,6 +4900,7 @@ app.get('/teacher/results/my', authMiddleware, checkRole(['Teacher']), async (re
             student,
             recordsByStudent.get(student.id) ?? [],
             reportExam.academicYear,
+            reportExam.startDate,
           );
           return enrollment
             ? [{
@@ -10961,13 +10963,13 @@ app.get('/teacher/marks', authMiddleware, checkRole(['Teacher']), async (req: Re
 
     const exam = await prisma.exam.findUnique({
       where: { id: String(examId) },
-      select: { id: true, academicYear: true },
+      select: { id: true, academicYear: true, startDate: true },
     });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
     const currentStudents = await prisma.student.findMany({ orderBy: { roll: 'asc' } });
     const records = await prisma.studentAcademicRecord.findMany({
       where: { studentId: { in: currentStudents.map((s) => s.id) } },
-      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
       orderBy: { createdAt: 'asc' },
     });
     const recordsByStudent = new Map<string, typeof records>();
@@ -10977,7 +10979,7 @@ app.get('/teacher/marks', authMiddleware, checkRole(['Teacher']), async (req: Re
       recordsByStudent.set(record.studentId, studentRecords);
     }
     const students = currentStudents.filter((student) => {
-      const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+      const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear, exam.startDate);
       return enrollment?.class === classInfo.name && (enrollment.section ?? '') === classInfo.section;
     });
     const studentIds = students.map((s: any) => s.id);
@@ -11065,7 +11067,7 @@ app.post('/teacher/marks', authMiddleware, checkRole(['Teacher']), async (req: R
     }
     const exam = await prisma.exam.findUnique({
       where: { id: String(examId) },
-      select: { id: true, typeId: true, status: true, academicYear: true },
+      select: { id: true, typeId: true, status: true, academicYear: true, startDate: true },
     });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
     if (exam.status === 'Published') {
@@ -11075,7 +11077,7 @@ app.post('/teacher/marks', authMiddleware, checkRole(['Teacher']), async (req: R
     const allStudents = await prisma.student.findMany({ select: { id: true, class: true, section: true, roll: true, academicYear: true } });
     const academicRecords = await prisma.studentAcademicRecord.findMany({
       where: { studentId: { in: allStudents.map((s) => s.id) } },
-      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
       orderBy: { createdAt: 'asc' },
     });
     const recordsByStudent = new Map<string, typeof academicRecords>();
@@ -11087,7 +11089,7 @@ app.post('/teacher/marks', authMiddleware, checkRole(['Teacher']), async (req: R
     const classStudentIds = new Set(
       allStudents
         .filter((student) => {
-          const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+          const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear, exam.startDate);
           return enrollment?.class === classInfo.name && (enrollment.section ?? '') === classInfo.section;
         })
         .map((student) => student.id),
@@ -11619,7 +11621,7 @@ app.get('/student/results', authMiddleware, authMiddleware, checkRole(['Student'
     });
     const enrollmentRecords = await prisma.studentAcademicRecord.findMany({
       where: { studentId: { in: allStudents.map((s) => s.id) } },
-      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
       orderBy: { createdAt: 'asc' },
     });
     const recordsByStudent = new Map<string, typeof enrollmentRecords>();
@@ -11635,7 +11637,8 @@ app.get('/student/results', authMiddleware, authMiddleware, checkRole(['Student'
     const exams: Array<{ id: string; name: string; resultData: any[]; overall: { totalMarks: number; fullMarks: number; percentage: number; grade: string; gpa: number; rank: number; passed: boolean; isAbsent: boolean; hasAbsence: boolean } }> = [];
     for (const [examId, list] of byExam.entries()) {
       const examYear = list[0].exam.academicYear;
-      const studentEnrollment = enrollmentForAcademicYear(student, recordsForStudent, examYear);
+      const examDate = list[0].exam.startDate;
+      const studentEnrollment = enrollmentForAcademicYear(student, recordsForStudent, examYear, examDate);
       const examClass = studentEnrollment?.class ?? null;
       const examSection = studentEnrollment?.section ?? null;
       const classmateIds = allStudents
@@ -11644,6 +11647,7 @@ app.get('/student/results', authMiddleware, authMiddleware, checkRole(['Student'
             classmate,
             recordsByStudent.get(classmate.id) ?? [],
             examYear,
+            examDate,
           );
           return !!studentEnrollment
             && enrollment?.class === examClass

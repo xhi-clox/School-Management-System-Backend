@@ -146,17 +146,33 @@ export interface AcademicEnrollment {
   roll?: number | null;
 }
 
-export const enrollmentForAcademicYear = <T extends AcademicEnrollment>(
+export const enrollmentForAcademicYear = <T extends AcademicEnrollment & { createdAt?: Date }>(
   student: EnrollmentContext,
   records: T[],
   academicYear?: string | null,
+  examDate?: Date | string | null,
 ): T | EnrollmentContext | null => {
   const targetYear = normalizeAcademicYear(academicYear);
   if (!targetYear) return student;
 
-  const historical = records.find(
-    (record) => normalizeAcademicYear(record.academicYear) === targetYear,
-  );
+  const recordsForYear = records
+    .filter((record) => normalizeAcademicYear(record.academicYear) === targetYear)
+    .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0));
+  if (examDate) {
+    const asOf = examDate instanceof Date ? examDate : new Date(examDate);
+    if (!Number.isNaN(asOf.getTime())) {
+      const examEnrollment = recordsForYear.find(
+        (record) => record.createdAt && record.createdAt >= asOf,
+      );
+      if (examEnrollment) return examEnrollment;
+
+      const currentYear = normalizeAcademicYear(student.academicYear);
+      if (currentYear === targetYear) return student;
+      return recordsForYear[recordsForYear.length - 1] ?? null;
+    }
+  }
+
+  const historical = recordsForYear[0];
   if (historical) return historical;
 
   const currentYear = normalizeAcademicYear(student.academicYear);
