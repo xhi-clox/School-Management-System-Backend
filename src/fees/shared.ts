@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 
 export type Tx = Prisma.TransactionClient;
 
@@ -79,15 +79,34 @@ export const getFeeState = (
   return dhakaDateKey(due) < dhakaDateKey(today) ? 'OVERDUE' : 'DUE';
 };
 
-/** BD academic year starts in July: Aug 2026 -> '2026-27', Jan 2026 -> '2025-26'. */
-export const academicYearForMonth = (year: number, month: number): string => {
-  const start = month >= 7 ? year : year - 1;
+/** Academic year label based on the configured first month (July by default). */
+export const academicYearForMonth = (year: number, month: number, startMonth = 7): string => {
+  const firstMonth = Number.isInteger(startMonth) && startMonth >= 1 && startMonth <= 12 ? startMonth : 7;
+  const start = month >= firstMonth ? year : year - 1;
   return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
 };
 
-export const academicYearForDate = (d: Date): string => {
+export const academicYearForDate = (d: Date, startMonth = 7): string => {
   const { year, month } = dhakaDateParts(d);
-  return academicYearForMonth(year, month);
+  return academicYearForMonth(year, month, startMonth);
+};
+
+export const academicYearForBillingPeriod = async (
+  db: PrismaClient | Tx,
+  billingPeriod: string,
+): Promise<string | null> => {
+  const match = billingPeriod.match(/^(\d{4})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  return academicYearForMonth(year, month, await getAcademicYearStartMonth(db));
+};
+
+export const getAcademicYearStartMonth = async (db: PrismaClient | Tx): Promise<number> => {
+  const settings = await db.institute.findFirst({ select: { academicYearStartMonth: true } });
+  const month = settings?.academicYearStartMonth ?? 7;
+  return Number.isInteger(month) && month >= 1 && month <= 12 ? month : 7;
 };
 
 /**
@@ -111,6 +130,66 @@ export const normalizeAcademicYear = (label?: string | null): string | null => {
     return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
   }
   return null;
+};
+
+export interface EnrollmentContext {
+  academicYear?: string | null;
+  class: string;
+  section?: string | null;
+  roll?: number | null;
+}
+
+export interface AcademicEnrollment {
+  academicYear: string;
+  class: string;
+  section?: string | null;
+  roll?: number | null;
+}
+
+export const enrollmentForAcademicYear = <T extends AcademicEnrollment>(
+  student: EnrollmentContext,
+  records: T[],
+  academicYear?: string | null,
+): T | EnrollmentContext | null => {
+  const targetYear = normalizeAcademicYear(academicYear);
+  if (!targetYear) return student;
+
+  const historical = records.find(
+    (record) => normalizeAcademicYear(record.academicYear) === targetYear,
+  );
+  if (historical) return historical;
+
+  const currentYear = normalizeAcademicYear(student.academicYear);
+  return !currentYear || currentYear === targetYear ? student : null;
+};
+
+export const enrollmentForBillingPeriod = <
+  T extends EnrollmentContext,
+  R extends AcademicEnrollment & { createdAt: Date },
+>(
+  student: T,
+  records: R[],
+  billingPeriod: string,
+  targetYear: string | null,
+  currentAcademicYear: string,
+): T | R | null => {
+  if (!targetYear) return student;
+  const period = billingPeriod.match(/^(\d{4})-(\d{2})$/);
+  if (!period) return student;
+  const periodStart = new Date(Date.UTC(Number(period[1]), Number(period[2]) - 1, 1));
+  const recordsForYear = records
+    .filter((record) => normalizeAcademicYear(record.academicYear) === targetYear)
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  const nextChange = recordsForYear.find((record) => record.createdAt >= periodStart);
+  if (nextChange) return nextChange;
+
+  if (normalizeAcademicYear(student.academicYear) === targetYear) return student;
+  const lastChange = recordsForYear[recordsForYear.length - 1];
+  if (lastChange) return lastChange;
+
+  return !normalizeAcademicYear(student.academicYear) && targetYear === currentAcademicYear
+    ? student
+    : null;
 };
 
 export const billingMonthStr = (year: number, month: number): string =>

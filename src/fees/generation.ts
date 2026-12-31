@@ -1,4 +1,11 @@
-import { money, roundMoney } from './shared';
+import {
+  academicYearForBillingPeriod,
+  academicYearForDate,
+  enrollmentForBillingPeriod,
+  getAcademicYearStartMonth,
+  money,
+  roundMoney,
+} from './shared';
 import {
   Db,
   FeeError,
@@ -118,6 +125,7 @@ async function loadEligibleStudents(db: Db) {
       admissionDate: true,
       admissionProrationMode: true,
       status: true,
+      academicYear: true,
     },
   });
 }
@@ -154,7 +162,47 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
   }
 
   const allStudents = await loadEligibleStudents(db);
-  const scoped = await filterByClass(db, allStudents, request.classId);
+  const billingAcademicYear = await academicYearForBillingPeriod(db, request.billingPeriod);
+  const startMonth = await getAcademicYearStartMonth(db);
+  const currentAcademicYear = academicYearForDate(new Date(), startMonth);
+  const enrollmentRecords = billingAcademicYear && allStudents.length
+    ? await db.studentAcademicRecord.findMany({
+        where: { studentId: { in: allStudents.map((student) => student.id) } },
+        select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
+        orderBy: { createdAt: 'asc' },
+      })
+    : [];
+  const recordsByStudent = new Map<string, typeof enrollmentRecords>();
+  for (const record of enrollmentRecords) {
+    const records = recordsByStudent.get(record.studentId) ?? [];
+    records.push(record);
+    recordsByStudent.set(record.studentId, records);
+  }
+  const unresolvedStudents: typeof allStudents = [];
+  const billingStudents = allStudents.flatMap((student) => {
+    const enrollment = enrollmentRecords.length
+      ? enrollmentForBillingPeriod(
+          student,
+          recordsByStudent.get(student.id) ?? [],
+          request.billingPeriod,
+          billingAcademicYear,
+          currentAcademicYear,
+        )
+      : billingAcademicYear
+        ? enrollmentForBillingPeriod(student, [], request.billingPeriod, billingAcademicYear, currentAcademicYear)
+        : student;
+    if (!enrollment) {
+      unresolvedStudents.push(student);
+      return [];
+    }
+    return [{
+      ...student,
+      class: enrollment.class,
+      section: enrollment.section ?? '',
+      roll: enrollment.roll ?? student.roll,
+    }];
+  });
+  const scoped = await filterByClass(db, billingStudents, request.classId);
 
   // Withdrawn, inactive and graduated students must not be billed. They are reported
   // separately rather than dropped silently, so the totals can be reconciled.
@@ -222,7 +270,16 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
   }
 
   const students_: PreviewRow[] = [];
-  const missingRows: MissingRow[] = [];
+  const missingRows: MissingRow[] = unresolvedStudents
+    .filter((student) => student.status === 'Active')
+    .map((student) => ({
+      studentId: student.id,
+      studentName: student.name,
+      admissionNo: student.admissionNo,
+      className: null,
+      section: null,
+      reason: `No enrollment history for ${billingAcademicYear}; this fee cannot be safely back-billed.`,
+    }));
   const alreadyRecordedRows: AlreadyRecordedRow[] = [];
   const deferredRows: DeferredRow[] = [];
 

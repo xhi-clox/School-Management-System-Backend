@@ -4,6 +4,9 @@ import {
   roundMoney,
   toNumber,
   academicYearForMonth,
+  normalizeAcademicYear,
+  getAcademicYearStartMonth,
+  enrollmentForAcademicYear,
   billingMonthStr,
   resolveStudentTuition,
   nextInvoiceNumber,
@@ -56,7 +59,10 @@ export const buildMonthlyBlueprint = async (
   const { year, month } = input;
   const dueDay = input.dueDay ?? 10;
   const billingMonth = billingMonthStr(year, month);
-  const academicYear = input.academicYear ?? academicYearForMonth(year, month);
+  const academicYear = input.academicYear
+    ? normalizeAcademicYear(input.academicYear)
+    : academicYearForMonth(year, month, await getAcademicYearStartMonth(prisma));
+  if (!academicYear) throw new Error('Invalid academic year');
 
   const structures = (await prisma.feeStructure.findMany({
     where: { isActive: true },
@@ -64,22 +70,19 @@ export const buildMonthlyBlueprint = async (
   })) as FeeStructureLike[];
 
   let classScope: { name: string; section: string } | null = null;
-  const studentWhere: any = { status: 'Active' };
   if (input.classId) {
     const cls = await prisma.schoolClass.findUnique({ where: { id: input.classId } });
     if (!cls) throw new Error('Class not found');
     classScope = { name: cls.name, section: cls.section };
-    studentWhere.class = cls.name;
-    studentWhere.section = cls.section;
   }
 
   const students = await prisma.student.findMany({
-    where: studentWhere,
+    where: { status: 'Active' },
     orderBy: [{ class: 'asc' }, { section: 'asc' }, { roll: 'asc' }],
   });
   const ids = students.map((s) => s.id);
 
-  const [existingInvoices, assignments] = await Promise.all([
+  const [existingInvoices, assignments, academicRecords] = await Promise.all([
     ids.length
       ? prisma.invoice.findMany({
           where: { type: 'tuition', billingMonth, studentId: { in: ids } },
@@ -92,64 +95,99 @@ export const buildMonthlyBlueprint = async (
           include: { feeStructure: true },
         })
       : Promise.resolve([]),
+    ids.length
+      ? prisma.studentAcademicRecord.findMany({
+          where: { studentId: { in: ids } },
+          select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+          orderBy: { createdAt: 'asc' },
+        })
+      : Promise.resolve([]),
   ]);
 
   const billedSet = new Set(existingInvoices.map((i) => i.studentId));
   const totalDaysInMonth = new Date(year, month, 0).getDate();
+  const recordsByStudent = new Map<string, typeof academicRecords>();
+  for (const record of academicRecords) {
+    const records = recordsByStudent.get(record.studentId) ?? [];
+    records.push(record);
+    recordsByStudent.set(record.studentId, records);
+  }
 
-  const rows: MonthlyRow[] = students.map((stu) => {
-    const baseRow = {
-      studentId: stu.id,
-      studentName: stu.name,
-      admissionNo: stu.admissionNo,
-      className: stu.class,
-      section: stu.section,
-      roll: stu.roll,
-    };
-
-    if (billedSet.has(stu.id)) {
-      return {
-        ...baseRow,
-        base: null,
-        discountPercent: 0,
-        customAmount: null,
-        finalAmount: null,
-        status: 'SKIP_EXISTS' as const,
-        reason: 'Already billed for this month',
+  const rows: MonthlyRow[] = students
+    .filter((stu) => {
+      if (!classScope) return true;
+      const enrollment = enrollmentForAcademicYear(stu, recordsByStudent.get(stu.id) ?? [], academicYear);
+      return enrollment?.class === classScope.name && (enrollment.section ?? '') === classScope.section;
+    })
+    .map((stu) => {
+      const enrollment = enrollmentForAcademicYear(stu, recordsByStudent.get(stu.id) ?? [], academicYear);
+      const enrolledStudent = enrollment
+        ? { ...stu, class: enrollment.class, section: enrollment.section ?? '', roll: enrollment.roll ?? stu.roll }
+        : null;
+      const baseRow = {
+        studentId: stu.id,
+        studentName: stu.name,
+        admissionNo: stu.admissionNo,
+        className: enrolledStudent?.class ?? stu.class,
+        section: enrolledStudent?.section ?? stu.section,
+        roll: enrolledStudent?.roll ?? stu.roll,
       };
-    }
 
-    const resolution = resolveStudentTuition(stu, structures, assignments as AssignmentLike[], year, month);
-    if (!resolution.finalAmount) {
-      return {
-        ...baseRow,
-        base: null,
-        discountPercent: 0,
-        customAmount: null,
-        finalAmount: null,
-        status: 'NO_STRUCTURE' as const,
-        reason: resolution.assignmentId ? 'Assignment has no usable tuition structure' : 'No active tuition structure for this class',
-      };
-    }
-
-    let final = resolution.finalAmount;
-    if (input.prorate) {
-      const ad = stu.admissionDate;
-      if (ad && ad.getFullYear() === year && ad.getMonth() + 1 === month) {
-        const remainingDays = totalDaysInMonth - ad.getDate() + 1;
-        final = money(final).div(totalDaysInMonth).times(remainingDays).toDecimalPlaces(2);
+      if (!enrolledStudent) {
+        return {
+          ...baseRow,
+          base: null,
+          discountPercent: 0,
+          customAmount: null,
+          finalAmount: null,
+          status: 'NO_STRUCTURE' as const,
+          reason: `No enrollment record for academic year ${academicYear}`,
+        };
       }
-    }
 
-    return {
-      ...baseRow,
-      base: toNumber(resolution.base),
-      discountPercent: resolution.discountPercent,
-      customAmount: resolution.customAmount ? toNumber(resolution.customAmount) : null,
-      finalAmount: toNumber(final),
-      status: 'BILL' as const,
-    };
-  });
+      if (billedSet.has(stu.id)) {
+        return {
+          ...baseRow,
+          base: null,
+          discountPercent: 0,
+          customAmount: null,
+          finalAmount: null,
+          status: 'SKIP_EXISTS' as const,
+          reason: 'Already billed for this month',
+        };
+      }
+
+      const resolution = resolveStudentTuition(enrolledStudent, structures, assignments as AssignmentLike[], year, month);
+      if (!resolution.finalAmount) {
+        return {
+          ...baseRow,
+          base: null,
+          discountPercent: 0,
+          customAmount: null,
+          finalAmount: null,
+          status: 'NO_STRUCTURE' as const,
+          reason: resolution.assignmentId ? 'Assignment has no usable tuition structure' : 'No active tuition structure for this class',
+        };
+      }
+
+      let final = resolution.finalAmount;
+      if (input.prorate) {
+        const ad = stu.admissionDate;
+        if (ad && ad.getFullYear() === year && ad.getMonth() + 1 === month) {
+          const remainingDays = totalDaysInMonth - ad.getDate() + 1;
+          final = money(final).div(totalDaysInMonth).times(remainingDays).toDecimalPlaces(2);
+        }
+      }
+
+      return {
+        ...baseRow,
+        base: toNumber(resolution.base),
+        discountPercent: resolution.discountPercent,
+        customAmount: resolution.customAmount ? toNumber(resolution.customAmount) : null,
+        finalAmount: toNumber(final),
+        status: 'BILL' as const,
+      };
+    });
 
   const summary: MonthlySummary = {
     billingMonth,

@@ -1,14 +1,19 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
   academicYearForMonth,
+  academicYearForBillingPeriod,
+  academicYearForDate,
   dhakaDateKey,
   dhakaDateParts,
   dueDateForBillingPeriod,
   DEFAULT_FEE_DUE_DAY,
+  enrollmentForBillingPeriod,
+  getAcademicYearStartMonth,
   logAudit,
   money,
   nextInvoiceNumber,
   roundMoney,
+  type EnrollmentContext,
 } from './shared';
 import type { Tx } from './shared';
 
@@ -670,6 +675,38 @@ export interface CreateFeeRecordResult {
 
 const FEE_TX_OPTIONS = { timeout: 30000, maxWait: 15000 };
 
+async function resolveBillingStudent<T extends EnrollmentContext & { id: string }>(
+  db: Db,
+  student: T,
+  billingPeriod: string,
+): Promise<(T & { section: string; roll: number }) | null> {
+  const academicYear = await academicYearForBillingPeriod(db, billingPeriod);
+  if (!academicYear) {
+    return { ...student, section: student.section ?? '', roll: student.roll ?? 0 };
+  }
+  const startMonth = await getAcademicYearStartMonth(db);
+  const records = await db.studentAcademicRecord.findMany({
+    where: { studentId: student.id },
+    select: { academicYear: true, class: true, section: true, roll: true, createdAt: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  const enrollment = enrollmentForBillingPeriod(
+    student,
+    records,
+    billingPeriod,
+    academicYear,
+    academicYearForDate(new Date(), startMonth),
+  );
+  return enrollment
+    ? {
+        ...student,
+        class: enrollment.class,
+        section: enrollment.section ?? '',
+        roll: enrollment.roll ?? student.roll ?? 0,
+      }
+    : null;
+}
+
 /**
  * The one and only place a FeeRecord is created.
  * Manual creation and bulk generation both go through here so the duplicate rule,
@@ -736,8 +773,14 @@ async function createFeeRecordCore(db: Db, input: CreateFeeRecordInput): Promise
     }
   }
 
+  const billingStudent = await resolveBillingStudent(db, student, billingPeriod);
+  if (!billingStudent) {
+    const academicYear = await academicYearForBillingPeriod(db, billingPeriod);
+    throw new FeeError(400, `No enrollment history for ${academicYear}; this fee cannot be safely back-billed.`);
+  }
+
   // Resolve the student's class so the correct assignment is used.
-  const classRow = await resolveStudentClass(db, student);
+  const classRow = await resolveStudentClass(db, billingStudent);
 
   let assignment = null as { id: string; amount: Prisma.Decimal } | null;
   if (classRow) {
@@ -988,13 +1031,30 @@ export async function previewBulkFeeRecords(
     db.student.findUnique({ where: { id: input.studentId } }),
   ]);
   const categoryById = new Map(categories.map((c) => [c.id, c]));
-  const classRow = student ? await resolveStudentClass(db, student) : null;
   const oneTimeCategoryIds = categories.filter((c) => c.frequency === 'once').map((c) => c.id);
 
+  const billingYearByPeriod = new Map<string, string | null>();
+  const billingStudentByPeriod = new Map<string, typeof student>();
+  const classRowByPeriod = new Map<string, Awaited<ReturnType<typeof resolveStudentClass>>>();
+  for (const billingPeriod of uniquePeriods) {
+    const billingYear = await academicYearForBillingPeriod(db, billingPeriod);
+    billingYearByPeriod.set(billingPeriod, billingYear);
+    const billingStudent = student
+      ? await resolveBillingStudent(db, student, billingPeriod)
+      : null;
+    billingStudentByPeriod.set(billingPeriod, billingStudent);
+    classRowByPeriod.set(
+      billingPeriod,
+      billingStudent ? await resolveStudentClass(db, billingStudent) : null,
+    );
+  }
+  const classIds = [...new Set(
+    [...classRowByPeriod.values()].flatMap((classRow) => classRow ? [classRow.id] : []),
+  )];
   const [assignments, existingRecords, overrides, legacyInvoices] = await Promise.all([
-    classRow
+    classIds.length
       ? db.feeAssignment.findMany({
-          where: { categoryId: { in: uniqueCategoryIds }, classId: classRow.id, isActive: true },
+          where: { categoryId: { in: uniqueCategoryIds }, classId: { in: classIds }, isActive: true },
         })
       : Promise.resolve([]),
     student
@@ -1033,7 +1093,9 @@ export async function previewBulkFeeRecords(
       : Promise.resolve([]),
   ]);
 
-  const assignmentByCategory = new Map(assignments.map((a) => [a.categoryId, a]));
+  const assignmentByClassCategory = new Map(
+    assignments.map((assignment) => [`${assignment.classId}::${assignment.categoryId}`, assignment]),
+  );
   const existingByKey = new Map(
     existingRecords.map((r) => [`${r.categoryId}::${r.billingPeriod}`, r]),
   );
@@ -1102,6 +1164,8 @@ export async function previewBulkFeeRecords(
         pushRow({ ...base, outcome: 'error', reason: 'Student not found.' });
         continue;
       }
+      const billingStudent = billingStudentByPeriod.get(billingPeriod) ?? null;
+      const classRow = classRowByPeriod.get(billingPeriod) ?? null;
       if (!category) {
         errors += 1;
         pushRow({ ...base, outcome: 'error', reason: 'Fee category not found.' });
@@ -1145,7 +1209,18 @@ export async function previewBulkFeeRecords(
         });
         continue;
       }
-      const assignment = assignmentByCategory.get(categoryId) ?? null;
+      if (!billingStudent) {
+        errors += 1;
+        pushRow({
+          ...base,
+          outcome: 'error',
+          reason: `No enrollment history for ${billingYearByPeriod.get(billingPeriod)}; this fee cannot be safely back-billed.`,
+        });
+        continue;
+      }
+      const assignment = classRow
+        ? assignmentByClassCategory.get(`${classRow.id}::${categoryId}`) ?? null
+        : null;
       if (!assignment && input.amount == null) {
         errors += 1;
         pushRow({ ...base, outcome: 'error', reason: missingAssignmentMessage(category.name, classRow) });
@@ -1156,8 +1231,8 @@ export async function previewBulkFeeRecords(
       const resolution = computeCharge({
         categoryFrequency: category.frequency,
         categoryProratesOnAdmission: category.prorateOnAdmission,
-        studentAdmissionProrationMode: student.admissionProrationMode,
-        admissionDate: student.admissionDate,
+        studentAdmissionProrationMode: billingStudent.admissionProrationMode,
+        admissionDate: billingStudent.admissionDate,
         billingPeriod,
         assignmentAmount: assignment?.amount ?? null,
         manualAmount: input.amount ?? null,
@@ -1285,7 +1360,13 @@ export async function ensureInvoiceForRecord(
 
   const year = Number(args.billingPeriod.slice(0, 4)) || new Date().getFullYear();
   const isAdmission = ADMISSION_PERIOD_RE.test(args.billingPeriod);
-  const academicYear = isAdmission ? `${year}-ADM` : academicYearForMonth(year, Number(args.billingPeriod.slice(5, 7)) || 1);
+  const academicYear = isAdmission
+    ? `${year}-ADM`
+    : academicYearForMonth(
+        year,
+        Number(args.billingPeriod.slice(5, 7)) || 1,
+        await getAcademicYearStartMonth(db),
+      );
 
   return db.invoice.create({
     data: {

@@ -30,6 +30,7 @@ import {
   nextInvoiceNumber,
   academicYearForDate,
   academicYearForMonth,
+  getAcademicYearStartMonth,
   normalizeAcademicYear,
   billingMonthStr,
   dhakaDateKey,
@@ -37,6 +38,7 @@ import {
   isVoided,
   PAYMENT_METHODS,
   normalizePaymentMethod,
+  enrollmentForAcademicYear,
   roundMoney as feeRoundMoney,
 } from './fees/shared';
 import { refreshRecordStatus } from './fees/records';
@@ -1055,7 +1057,10 @@ app.get('/students', authMiddleware, authMiddleware, checkRole(['Admin', 'Teache
         return res.json([]);
       }
       const students = await prisma.student.findMany({
-        where: { OR: classes.map((c) => ({ class: c.name, section: c.section })) },
+        where: {
+          OR: classes.map((c) => ({ class: c.name, section: c.section })),
+          status: ACTIVE_STUDENT_STATUS,
+        },
         orderBy: { createdAt: 'desc' }
       });
       return res.json(students);
@@ -1074,6 +1079,7 @@ app.get('/students/rolls/used', authMiddleware, authMiddleware, checkRole(['Admi
       where: {
         class: String(cls),
         ...(section ? { section: String(section) } : {}),
+        status: ACTIVE_STUDENT_STATUS,
         roll: { gt: 0 }
       },
       select: { roll: true }
@@ -1349,6 +1355,11 @@ app.post('/students', authMiddleware, checkRole(['Admin']), async (req: Request,
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  if (parsed.data.academicYear) {
+    const academicYear = normalizeAcademicYear(parsed.data.academicYear);
+    if (!academicYear) return res.status(400).json({ error: 'Invalid academic year' });
+    parsed.data.academicYear = academicYear;
+  }
 
   let { admissionNo } = parsed.data;
   if (!admissionNo) {
@@ -1466,6 +1477,11 @@ app.put('/students/:id', authMiddleware, checkRole(['Admin']), async (req: Reque
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
   if (parsed.data.avatar === '') parsed.data.avatar = null;
+  if (parsed.data.academicYear !== undefined && parsed.data.academicYear !== null) {
+    const academicYear = normalizeAcademicYear(parsed.data.academicYear);
+    if (!academicYear) return res.status(400).json({ error: 'Invalid academic year' });
+    parsed.data.academicYear = academicYear;
+  }
 
   // Prisma rejects null for DateTime fields - remove them so the value is left unchanged.
   const data: any = { ...parsed.data };
@@ -1497,14 +1513,30 @@ app.delete('/students/:id', authMiddleware, checkRole(['Admin']), async (req: Re
   }
 });
 
-function academicYearRange(label?: string | null): { start: Date | null; end: Date | null } {
-  if (!label) return { start: null, end: null };
-  const match = label.match(/(\d{4})/);
-  if (!match) return { start: null, end: null };
-  const startYear = Number(match[1]);
-  // July-to-June academic year convention (matches the promotion default)
-  return { start: new Date(startYear, 6, 1), end: new Date(startYear + 1, 6, 1) };
+function academicYearRange(label?: string | null, startMonth = 7): { start: Date | null; end: Date | null } {
+  const canonicalYear = normalizeAcademicYear(label);
+  if (!canonicalYear) return { start: null, end: null };
+  const firstMonth = Number.isInteger(startMonth) && startMonth >= 1 && startMonth <= 12 ? startMonth : 7;
+  const startYear = Number(canonicalYear.slice(0, 4));
+  return {
+    start: new Date(Date.UTC(startYear, firstMonth - 1, 1)),
+    end: new Date(Date.UTC(startYear + 1, firstMonth - 1, 1)),
+  };
 }
+
+function academicYearAliases(label?: string | null): string[] {
+  const canonical = normalizeAcademicYear(label);
+  if (!canonical) return [];
+  const start = Number(canonical.slice(0, 4));
+  return [...new Set([canonical, `${start}-${start + 1}`, String(start)])];
+}
+
+const promotionClassOrder = [
+  'Nursery', 'KG', 'Pre-Primary',
+  'Class 1', 'Class 2', 'Class 3', 'Class 4', 'Class 5',
+  'Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10',
+  'Class 11', 'Class 12',
+];
 
 app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
@@ -1516,125 +1548,373 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
         newSection: z.string().optional(),
         newAcademicYear: z.string().optional(),
       })).min(1),
+      allowFailedPromotion: z.boolean().optional().default(false),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const promotions = parsed.data.promotions;
+    const promotions = parsed.data.promotions.map((promotion) => ({
+      ...promotion,
+      newAcademicYear: promotion.newAcademicYear
+        ? normalizeAcademicYear(promotion.newAcademicYear)
+        : undefined,
+    }));
 
-    // Non-graduate actions need a destination
+    const requestedIds = promotions.map((promotion) => promotion.studentId);
+    if (new Set(requestedIds).size !== requestedIds.length) {
+      return res.status(400).json({ error: 'Each student may appear only once in a promotion request.' });
+    }
+
     for (const p of promotions) {
-      if (p.action !== 'graduate' && (!p.newClass || !p.newSection || !p.newAcademicYear)) {
-        return res.status(400).json({ error: `${p.action} action requires newClass, newSection and newAcademicYear` });
+      if (p.action !== 'graduate' && (!p.newClass || p.newSection === undefined || !p.newAcademicYear)) {
+        return res.status(400).json({ error: `${p.action} action requires a valid class, section and academic year.` });
+      }
+      if (p.action !== 'graduate' && !normalizeAcademicYear(p.newAcademicYear)) {
+        return res.status(400).json({ error: `Invalid academic year "${p.newAcademicYear}". Use YYYY-YY or YYYY-YYYY.` });
       }
     }
 
     const students = await prisma.student.findMany({
-      where: { id: { in: promotions.map(p => p.studentId) } },
-      select: { id: true, class: true, section: true, roll: true, academicYear: true, status: true },
+      where: { id: { in: requestedIds } },
+      select: { id: true, name: true, admissionNo: true, class: true, section: true, roll: true, academicYear: true, status: true },
     });
     const studentMap = new Map(students.map(s => [s.id, s]));
 
-    let skipped = 0;
-    let promotedCount = 0;
-    let graduatedCount = 0;
-    let retainedCount = 0;
-    const operations: any[] = [];
-
-    const promoteItems: { student: any; newClass: string; newSection: string; newAcademicYear: string }[] = [];
-    const graduateIds: string[] = [];
-    const retainItems: { student: any; newAcademicYear: string }[] = [];
-
     for (const p of promotions) {
       const student = studentMap.get(p.studentId);
-      if (!student) { skipped++; continue; }
+      if (!student || p.action === 'graduate') continue;
 
-      if (p.action === 'promote') {
-        const alreadyThere =
-          student.class === p.newClass &&
-          student.section === p.newSection &&
-          student.academicYear === p.newAcademicYear;
-        if (student.status !== 'Active' || alreadyThere) { skipped++; continue; }
-        promoteItems.push({ student, newClass: p.newClass!, newSection: p.newSection!, newAcademicYear: p.newAcademicYear! });
-      } else if (p.action === 'graduate') {
-        if (student.status !== 'Active') { skipped++; continue; }
-        graduateIds.push(student.id);
-      } else {
-        if (student.status !== 'Active' || student.academicYear === p.newAcademicYear) { skipped++; continue; }
-        retainItems.push({ student, newAcademicYear: p.newAcademicYear! });
+      const currentYear = normalizeAcademicYear(student.academicYear);
+      const targetYear = p.newAcademicYear!;
+      const nextYear = currentYear
+        ? normalizeAcademicYear(`${Number(currentYear.slice(0, 4)) + 1}`)
+        : null;
+      const sameYearSectionChange =
+        p.action === 'promote'
+        && currentYear === targetYear
+        && student.class === p.newClass
+        && student.section !== p.newSection;
+
+      if (p.action === 'retain' && (student.class !== p.newClass || student.section !== p.newSection)) {
+        return res.status(400).json({ error: `Retain action must keep ${student.name} in the same class and section.` });
+      }
+      if (p.action === 'promote' && student.class !== p.newClass) {
+        const sourceIndex = promotionClassOrder.indexOf(student.class);
+        const destinationIndex = promotionClassOrder.indexOf(p.newClass!);
+        if (sourceIndex >= 0 && destinationIndex >= 0 && destinationIndex < sourceIndex) {
+          return res.status(400).json({ error: `Promotion cannot move ${student.name} backward from ${student.class} to ${p.newClass}.` });
+        }
+      }
+      if (!sameYearSectionChange && currentYear && targetYear !== nextYear) {
+        return res.status(400).json({
+          error: `Target year for ${student.name} must be the next academic year (${nextYear}).`,
+        });
+      }
+      if (sameYearSectionChange && student.class === p.newClass && student.section === p.newSection) {
+        return res.status(400).json({ error: `Section change for ${student.name} must use a different section.` });
       }
     }
 
-    // Promote: re-assign rolls per destination class/section (excluding students being moved)
-    const promoteGroups = new Map<string, typeof promoteItems>();
-    for (const item of promoteItems) {
-      const key = `${item.newClass}||${item.newSection}`;
-      const group = promoteGroups.get(key) ?? [];
-      group.push(item);
-      promoteGroups.set(key, group);
-    }
-    for (const [key, group] of promoteGroups) {
-      const [newClass, newSection] = key.split('||');
-      const ids = group.map(g => g.student.id);
-      const existing = await prisma.student.aggregate({
-        where: { class: newClass, section: newSection, id: { notIn: ids } },
-        _max: { roll: true },
+    const destinationPairs = promotions
+      .filter((p) => p.action !== 'graduate')
+      .map((p) => ({ name: p.newClass!, section: p.newSection! }));
+    const affectedClassPairs = [
+      ...destinationPairs,
+      ...students.map((student) => ({ name: student.class, section: student.section })),
+    ];
+    const affectedClasses = await prisma.schoolClass.findMany({
+      where: { OR: affectedClassPairs },
+      select: { id: true, name: true, section: true },
+    });
+    const classKey = (name: string, section: string) => JSON.stringify([name, section]);
+    const classByKey = new Map(affectedClasses.map((cls) => [classKey(cls.name, cls.section), cls]));
+    const missingDestination = destinationPairs.find((pair) => !classByKey.has(classKey(pair.name, pair.section)));
+    if (missingDestination) {
+      return res.status(400).json({
+        error: `Destination class "${missingDestination.name} - ${missingDestination.section}" does not exist.`,
       });
-      let nextRoll = (existing._max.roll ?? 0) + 1;
+    }
 
-      group.forEach((g, i) => {
-        const { start, end } = academicYearRange(g.student.academicYear);
-        operations.push(
-          prisma.student.update({
-            where: { id: g.student.id },
-            data: { class: newClass, section: newSection, academicYear: g.newAcademicYear, roll: nextRoll + i },
-          }),
-          prisma.studentAcademicRecord.create({
+    const failedWarnings: Array<{
+      studentId: string;
+      studentName: string;
+      examName: string;
+      academicYear: string;
+      grade: string;
+      percentage: number;
+    }> = [];
+    const actionStudentIds = promotions.filter((p) => p.action !== 'retain').map((p) => p.studentId);
+    if (actionStudentIds.length) {
+      const publishedExams = await prisma.exam.findMany({
+        where: { status: 'Published', results: { some: { studentId: { in: actionStudentIds } } } },
+        orderBy: { startDate: 'desc' },
+        select: { id: true, name: true, academicYear: true },
+      });
+      const warnedStudentIds = new Set<string>();
+      for (const exam of publishedExams) {
+        const report = await buildExamReport(exam.id);
+        for (const result of report.students) {
+          const student = studentMap.get(result.studentId);
+          if (!student || warnedStudentIds.has(result.studentId) || !result.failed) continue;
+          const studentYear = normalizeAcademicYear(student.academicYear);
+          if (studentYear && studentYear !== normalizeAcademicYear(exam.academicYear)) continue;
+          failedWarnings.push({
+            studentId: student.id,
+            studentName: student.name,
+            examName: exam.name,
+            academicYear: exam.academicYear,
+            grade: result.grade,
+            percentage: result.percentage,
+          });
+          warnedStudentIds.add(student.id);
+        }
+      }
+    }
+    if (failedWarnings.length && !parsed.data.allowFailedPromotion) {
+      return res.status(409).json({
+        code: 'FAILED_RESULTS_CONFIRMATION_REQUIRED',
+        error: 'Some selected students have failing published results.',
+        warnings: failedWarnings,
+      });
+    }
+
+    const startMonth = await getAcademicYearStartMonth(prisma);
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw(Prisma.sql`
+        SELECT id FROM "Student"
+        WHERE id IN (${Prisma.join(requestedIds)})
+        ORDER BY id
+        FOR UPDATE
+      `);
+      const lockedStudents = await tx.student.findMany({
+        where: { id: { in: requestedIds } },
+        select: { id: true, name: true, admissionNo: true, class: true, section: true, roll: true, academicYear: true, status: true },
+      });
+      const lockedStudentMap = new Map(lockedStudents.map((student) => [student.id, student]));
+      const skippedStudents: Array<{ studentId: string; studentName: string; reason: string }> = [];
+      const promoteItems: Array<{ student: (typeof lockedStudents)[number]; newClass: string; newSection: string; newAcademicYear: string; sectionChange: boolean }> = [];
+      const graduateItems: Array<{ student: (typeof lockedStudents)[number] }> = [];
+      const retainItems: Array<{ student: (typeof lockedStudents)[number]; newAcademicYear: string }> = [];
+
+      for (const promotion of promotions) {
+        const student = lockedStudentMap.get(promotion.studentId);
+        if (!student) {
+          skippedStudents.push({ studentId: promotion.studentId, studentName: 'Unknown student', reason: 'Student not found.' });
+          continue;
+        }
+        const snapshot = studentMap.get(promotion.studentId);
+        if (snapshot && (
+          snapshot.class !== student.class
+          || snapshot.section !== student.section
+          || snapshot.roll !== student.roll
+          || snapshot.academicYear !== student.academicYear
+          || snapshot.status !== student.status
+        )) {
+          skippedStudents.push({
+            studentId: student.id,
+            studentName: student.name,
+            reason: 'Enrollment changed while processing; refresh and try again.',
+          });
+          continue;
+        }
+        if (student.status !== ACTIVE_STUDENT_STATUS) {
+          skippedStudents.push({
+            studentId: student.id,
+            studentName: student.name,
+            reason: student.status === 'pending_payment' ? 'Admission payment is pending.' : `Student is ${student.status}.`,
+          });
+          continue;
+        }
+        if (promotion.action === 'graduate') {
+          graduateItems.push({ student });
+          continue;
+        }
+
+        const currentYear = normalizeAcademicYear(student.academicYear);
+        const targetYear = promotion.newAcademicYear!;
+        const nextYear = currentYear
+          ? normalizeAcademicYear(`${Number(currentYear.slice(0, 4)) + 1}`)
+          : null;
+        const sectionChange =
+          promotion.action === 'promote'
+          && currentYear === targetYear
+          && student.class === promotion.newClass
+          && student.section !== promotion.newSection;
+        if (currentYear && !sectionChange && targetYear !== nextYear) {
+          skippedStudents.push({ studentId: student.id, studentName: student.name, reason: 'Enrollment changed while processing; refresh and try again.' });
+          continue;
+        }
+        if (sectionChange && student.section === promotion.newSection) {
+          skippedStudents.push({ studentId: student.id, studentName: student.name, reason: 'Student is already in that section.' });
+          continue;
+        }
+        if (promotion.action === 'retain') {
+          if (currentYear === targetYear || !nextYear || targetYear !== nextYear) {
+            skippedStudents.push({ studentId: student.id, studentName: student.name, reason: 'Target academic year is not the next year.' });
+            continue;
+          }
+          retainItems.push({ student, newAcademicYear: targetYear });
+        } else {
+          const alreadyThere =
+            student.class === promotion.newClass
+            && student.section === promotion.newSection
+            && currentYear === targetYear;
+          if (alreadyThere) {
+            skippedStudents.push({ studentId: student.id, studentName: student.name, reason: 'Student is already enrolled there for that year.' });
+            continue;
+          }
+          promoteItems.push({
+            student,
+            newClass: promotion.newClass!,
+            newSection: promotion.newSection!,
+            newAcademicYear: targetYear,
+            sectionChange,
+          });
+        }
+      }
+
+      const affectedClassIds = new Set<string>();
+      for (const item of promoteItems) {
+        affectedClassIds.add(classByKey.get(classKey(item.newClass, item.newSection))!.id);
+        if (classKey(item.student.class, item.student.section) !== classKey(item.newClass, item.newSection)) {
+          const sourceClass = classByKey.get(classKey(item.student.class, item.student.section));
+          if (sourceClass) affectedClassIds.add(sourceClass.id);
+        }
+      }
+      for (const { student } of graduateItems) {
+        const sourceClass = classByKey.get(classKey(student.class, student.section));
+        if (sourceClass) affectedClassIds.add(sourceClass.id);
+      }
+      const lockedClassIds = [...affectedClassIds];
+      if (lockedClassIds.length) {
+        await tx.$queryRaw(Prisma.sql`
+          SELECT id FROM "SchoolClass"
+          WHERE id IN (${Prisma.join(lockedClassIds)})
+          ORDER BY id
+          FOR UPDATE
+        `);
+      }
+
+      const promoteGroups = new Map<string, typeof promoteItems>();
+      for (const item of promoteItems) {
+        const key = classKey(item.newClass, item.newSection);
+        const group = promoteGroups.get(key) ?? [];
+        group.push(item);
+        promoteGroups.set(key, group);
+      }
+
+      for (const [key, group] of promoteGroups) {
+        const [newClass, newSection] = JSON.parse(key) as [string, string];
+        const incomingIds = group.map((item) => item.student.id);
+        const leavingIds = [
+          ...promoteItems
+            .filter((item) =>
+              classKey(item.student.class, item.student.section) === key
+              && classKey(item.newClass, item.newSection) !== key,
+            )
+            .map((item) => item.student.id),
+          ...graduateItems
+            .filter((item) => classKey(item.student.class, item.student.section) === key)
+            .map((item) => item.student.id),
+        ];
+        const existing = await tx.student.aggregate({
+          where: {
+            class: newClass,
+            section: newSection,
+            status: ACTIVE_STUDENT_STATUS,
+            id: { notIn: [...new Set([...incomingIds, ...leavingIds])] },
+          },
+          _max: { roll: true },
+        });
+        group.sort((a, b) =>
+          a.student.roll - b.student.roll
+          || a.student.admissionNo.localeCompare(b.student.admissionNo)
+          || a.student.name.localeCompare(b.student.name),
+        );
+        const nextRoll = (existing._max.roll ?? 0) + 1;
+        for (const [index, item] of group.entries()) {
+          const { start, end } = academicYearRange(item.student.academicYear, startMonth);
+          const movesToDifferentFeeClass =
+            item.student.class !== item.newClass || item.student.section !== item.newSection;
+          const closesAt = item.sectionChange || !movesToDifferentFeeClass
+            ? null
+            : (() => {
+                const yearStart = academicYearRange(item.newAcademicYear, startMonth).start;
+                return yearStart
+                  ? new Date(Date.UTC(yearStart.getUTCFullYear(), yearStart.getUTCMonth(), 0))
+                  : null;
+              })();
+          const openOverrides = closesAt
+            ? await tx.studentFeeOverride.findMany({
+                where: {
+                  studentId: item.student.id,
+                  billingPeriod: null,
+                  validTo: null,
+                  validFrom: { lt: closesAt },
+                },
+                select: { id: true },
+              })
+            : [];
+          if (closesAt && openOverrides.length) {
+            await tx.studentFeeOverride.updateMany({
+              where: { id: { in: openOverrides.map((override) => override.id) }, validTo: null },
+              data: { validTo: closesAt },
+            });
+          }
+          await tx.student.update({
+            where: { id: item.student.id },
             data: {
-              studentId: g.student.id,
-              academicYear: g.student.academicYear || '',
-              class: g.student.class,
-              section: g.student.section,
-              roll: g.student.roll,
-              status: 'Promoted',
+              class: newClass,
+              section: newSection,
+              academicYear: item.newAcademicYear,
+              roll: nextRoll + index,
+            },
+          });
+          await tx.studentAcademicRecord.create({
+            data: {
+              studentId: item.student.id,
+              academicYear: normalizeAcademicYear(item.student.academicYear) ?? '',
+              class: item.student.class,
+              section: item.student.section,
+              roll: item.student.roll,
+              status: item.sectionChange ? 'Section Changed' : 'Promoted',
               startDate: start,
               endDate: end,
+              closedFeeOverrideIds: openOverrides.map((override) => override.id),
+              feeOverridesClosedUntil: closesAt,
             },
-          })
-        );
-      });
-    }
-    promotedCount = promoteItems.length;
+          });
+        }
+      }
 
-    // Graduate: mark status only, keep class/section/year so history stays browsable
-    for (const g of students.filter(s => graduateIds.includes(s.id))) {
-      const { start, end } = academicYearRange(g.academicYear);
-      operations.push(
-        prisma.student.update({ where: { id: g.id }, data: { status: 'Graduated' } }),
-        prisma.studentAcademicRecord.create({
+      for (const { student } of graduateItems) {
+        const { start, end } = academicYearRange(student.academicYear, startMonth);
+        await tx.student.update({
+          where: { id: student.id },
+          data: { status: 'Graduated', roll: 0 },
+        });
+        await tx.studentAcademicRecord.create({
           data: {
-            studentId: g.id,
-            academicYear: g.academicYear || '',
-            class: g.class,
-            section: g.section,
-            roll: g.roll,
+            studentId: student.id,
+            academicYear: normalizeAcademicYear(student.academicYear) ?? '',
+            class: student.class,
+            section: student.section,
+            roll: student.roll,
             status: 'Graduated',
             startDate: start,
             endDate: end,
           },
-        })
-      );
-    }
-    graduatedCount = graduateIds.length;
-
-    // Retain: keep class/section/roll, bump year
-    for (const item of retainItems) {
-      const { start, end } = academicYearRange(item.student.academicYear);
-      operations.push(
-        prisma.student.update({ where: { id: item.student.id }, data: { academicYear: item.newAcademicYear } }),
-        prisma.studentAcademicRecord.create({
+        });
+      }
+      for (const item of retainItems) {
+        const { start, end } = academicYearRange(item.student.academicYear, startMonth);
+        await tx.student.update({
+          where: { id: item.student.id },
+          data: { academicYear: item.newAcademicYear },
+        });
+        await tx.studentAcademicRecord.create({
           data: {
             studentId: item.student.id,
-            academicYear: item.student.academicYear || '',
+            academicYear: normalizeAcademicYear(item.student.academicYear) ?? '',
             class: item.student.class,
             section: item.student.section,
             roll: item.student.roll,
@@ -1642,19 +1922,101 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
             startDate: start,
             endDate: end,
           },
-        })
-      );
-    }
-    retainedCount = retainItems.length;
+        });
+      }
 
-    if (operations.length > 0) {
-      await prisma.$transaction(operations);
-    }
+      return {
+        promoted: promoteItems.filter((item) => !item.sectionChange).length,
+        sectionChanged: promoteItems.filter((item) => item.sectionChange).length,
+        graduated: graduateItems.length,
+        retained: retainItems.length,
+        skippedStudents,
+      };
+    });
 
-    res.json({ success: true, promoted: promotedCount, graduated: graduatedCount, retained: retainedCount, skipped });
+    res.json({
+      success: true,
+      ...result,
+      skipped: result.skippedStudents.length,
+      warnings: failedWarnings,
+    });
   } catch (error: any) {
+    if (error instanceof HttpError) return res.status(error.status).json({ error: error.message });
     console.error('Promote students error:', error);
     res.status(500).json({ error: 'Failed to promote students', details: error.message });
+  }
+});
+
+app.post('/students/:id/history/:recordId/undo', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  try {
+    const { id, recordId } = req.params;
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw(Prisma.sql`SELECT id FROM "Student" WHERE id = ${id} FOR UPDATE`);
+      const [student, record, latest] = await Promise.all([
+        tx.student.findUnique({ where: { id } }),
+        tx.studentAcademicRecord.findFirst({ where: { id: recordId, studentId: id } }),
+        tx.studentAcademicRecord.findFirst({
+          where: { studentId: id },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        }),
+      ]);
+      if (!student) throw new HttpError(404, 'Student not found.');
+      if (!record) throw new HttpError(404, 'Enrollment history record not found.');
+      if (latest?.id !== record.id) throw new HttpError(409, 'Only the most recent enrollment change can be undone.');
+
+      const recordYear = normalizeAcademicYear(record.academicYear);
+      const currentYear = normalizeAcademicYear(student.academicYear);
+      const sameYearSectionChange =
+        record.status === 'Section Changed'
+        && recordYear === currentYear
+        && student.class === record.class
+        && student.section !== record.section
+        && student.status === ACTIVE_STUDENT_STATUS;
+      const graduation =
+        record.status === 'Graduated'
+        && student.status === 'Graduated'
+        && recordYear === currentYear
+        && student.roll === 0;
+      const nextYear =
+        recordYear
+          ? normalizeAcademicYear(`${Number(recordYear.slice(0, 4)) + 1}`)
+          : null;
+      const yearRollover =
+        ['Promoted', 'Retained'].includes(record.status)
+        && student.status === ACTIVE_STUDENT_STATUS
+        && currentYear === nextYear;
+      if (!sameYearSectionChange && !graduation && !yearRollover) {
+        throw new HttpError(409, 'The student has changed since this record was created; this history entry cannot be safely undone.');
+      }
+
+      await tx.student.update({
+        where: { id },
+        data: {
+          class: record.class,
+          section: record.section ?? '',
+          roll: record.roll ?? 0,
+          academicYear: record.academicYear,
+          status: ACTIVE_STUDENT_STATUS,
+        },
+      });
+      if (record.closedFeeOverrideIds.length && record.feeOverridesClosedUntil) {
+        await tx.studentFeeOverride.updateMany({
+          where: {
+            id: { in: record.closedFeeOverrideIds },
+            studentId: id,
+            validTo: record.feeOverridesClosedUntil,
+          },
+          data: { validTo: null },
+        });
+      }
+      await tx.studentAcademicRecord.delete({ where: { id: record.id } });
+      return { success: true, studentId: id, restoredAcademicYear: record.academicYear };
+    });
+    res.json(result);
+  } catch (error: any) {
+    if (error instanceof HttpError) return res.status(error.status).json({ error: error.message });
+    console.error('Undo student history error:', error);
+    res.status(500).json({ error: 'Failed to undo enrollment history', details: error.message });
   }
 });
 
@@ -1685,7 +2047,7 @@ app.get('/students/:id/attendance', authMiddleware, checkRole(['Admin']), async 
   try {
     const { id } = req.params;
     const { academicYear } = req.query as any;
-    const { start, end } = academicYearRange(academicYear);
+    const { start, end } = academicYearRange(academicYear, await getAcademicYearStartMonth(prisma));
     if (!start || !end) return res.status(400).json({ error: 'A valid academicYear is required' });
 
     const records = await prisma.attendance.findMany({
@@ -1704,17 +2066,19 @@ app.get('/students/:id/results', authMiddleware, checkRole(['Admin']), async (re
   try {
     const { id } = req.params;
     const { academicYear } = req.query as any;
-    const where: any = { studentId: id };
-    if (academicYear) where.exam = { academicYear };
-
     const results = await prisma.result.findMany({
-      where,
+      where: { studentId: id },
       include: { exam: true },
       orderBy: { createdAt: 'desc' },
     });
-    const subjectIds = [...new Set(results.map(r => r.subjectId))];
+    const canonicalYear = academicYear ? normalizeAcademicYear(academicYear) : null;
+    if (academicYear && !canonicalYear) return res.status(400).json({ error: 'A valid academicYear is required.' });
+    const filtered = canonicalYear
+      ? results.filter((result) => normalizeAcademicYear(result.exam.academicYear) === canonicalYear)
+      : results;
+    const subjectIds = [...new Set(filtered.map(r => r.subjectId))];
     const subjects = await prisma.subject.findMany({ where: { id: { in: subjectIds } } });
-    res.json({ results, subjects });
+    res.json({ results: filtered, subjects });
   } catch (error: any) {
     console.error('Error fetching student results:', error);
     res.status(500).json({ error: 'Failed to fetch student results', details: error.message });
@@ -1730,9 +2094,10 @@ app.post('/students/marksheet-insights', authMiddleware, checkRole(['Admin']), a
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-    const { academicYear } = parsed.data;
+    const academicYear = normalizeAcademicYear(parsed.data.academicYear);
+    if (!academicYear) return res.status(400).json({ error: 'A valid academicYear is required.' });
     const studentIds = [...new Set(parsed.data.studentIds)];
-    const { start, end } = academicYearRange(academicYear);
+    const { start, end } = academicYearRange(academicYear, await getAcademicYearStartMonth(prisma));
     if (!start || !end) return res.status(400).json({ error: 'A valid academicYear is required' });
 
     const insights = new Map(studentIds.map((studentId) => [
@@ -1750,7 +2115,7 @@ app.post('/students/marksheet-insights', authMiddleware, checkRole(['Admin']), a
         select: { studentId: true, status: true },
       }),
       prisma.exam.findMany({
-        where: { academicYear },
+        where: { academicYear: { in: academicYearAliases(academicYear) } },
         orderBy: [{ startDate: 'asc' }, { name: 'asc' }],
         select: { id: true },
       }),
@@ -1811,7 +2176,7 @@ app.get('/students/:id/fees', authMiddleware, checkRole(['Admin']), async (req: 
   try {
     const { id } = req.params;
     const { academicYear } = req.query as any;
-    const { start, end } = academicYearRange(academicYear);
+    const { start, end } = academicYearRange(academicYear, await getAcademicYearStartMonth(prisma));
     if (!start || !end) return res.status(400).json({ error: 'A valid academicYear is required' });
 
     const invoices = await prisma.invoice.findMany({
@@ -1838,48 +2203,71 @@ app.get('/students/:id/fees', authMiddleware, checkRole(['Admin']), async (req: 
 app.get('/promotions/archive', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const { academicYear } = req.query as any;
-
-    const recordYears = await prisma.studentAcademicRecord.findMany({ distinct: ['academicYear'], select: { academicYear: true } });
-    const studentYears = await prisma.student.findMany({ distinct: ['academicYear'], select: { academicYear: true } });
+    const [records, current] = await Promise.all([
+      prisma.studentAcademicRecord.findMany({
+        include: {
+          student: { select: { id: true, name: true, admissionNo: true, avatar: true, gender: true } },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      }),
+      prisma.student.findMany({
+        select: { id: true, name: true, admissionNo: true, avatar: true, gender: true, class: true, section: true, roll: true, status: true, academicYear: true },
+      }),
+    ]);
     const years = Array.from(new Set([
-      ...recordYears.map(r => r.academicYear),
-      ...studentYears.map(s => s.academicYear),
-    ])).filter(Boolean).sort().reverse();
+      ...records.map((record) => normalizeAcademicYear(record.academicYear)),
+      ...current.map((student) => normalizeAcademicYear(student.academicYear)),
+    ])).filter((year): year is string => !!year).sort().reverse();
 
     if (!academicYear) return res.json({ years, students: [] });
+    const requestedYear = normalizeAcademicYear(String(academicYear));
+    if (!requestedYear) return res.status(400).json({ error: 'A valid academicYear is required.' });
 
-    const records = await prisma.studentAcademicRecord.findMany({
-      where: { academicYear },
-      include: {
-        student: { select: { id: true, name: true, admissionNo: true, avatar: true, gender: true } },
-      },
-      orderBy: [{ class: 'asc' }, { section: 'asc' }, { roll: 'asc' }],
-    });
+    const latestRecordByStudent = new Map<string, (typeof records)[number]>();
+    for (const record of records) {
+      if (normalizeAcademicYear(record.academicYear) !== requestedYear || latestRecordByStudent.has(record.studentId)) continue;
+      latestRecordByStudent.set(record.studentId, record);
+    }
 
-    const current = await prisma.student.findMany({
-      where: { academicYear },
-      select: { id: true, name: true, admissionNo: true, avatar: true, gender: true, class: true, section: true, roll: true, status: true },
-      orderBy: [{ class: 'asc' }, { section: 'asc' }, { roll: 'asc' }],
-    });
+    const rowsByStudent = new Map<string, any>();
+    for (const [studentId, record] of latestRecordByStudent) {
+      rowsByStudent.set(studentId, {
+        id: record.student.id,
+        name: record.student.name,
+        admissionNo: record.student.admissionNo,
+        avatar: record.student.avatar,
+        gender: record.student.gender,
+        class: record.class,
+        section: record.section || '',
+        roll: record.roll,
+        status: record.status,
+      });
+    }
 
-    const mapped = records.map((r: any) => ({
-      id: r.student.id,
-      name: r.student.name,
-      admissionNo: r.student.admissionNo,
-      avatar: r.student.avatar,
-      gender: r.student.gender,
-      class: r.class,
-      section: r.section || '',
-      roll: r.roll,
-      status: r.status,
-    }));
+    for (const student of current) {
+      if (normalizeAcademicYear(student.academicYear) !== requestedYear) continue;
+      if (student.status === 'Graduated' && rowsByStudent.has(student.id)) continue;
+      rowsByStudent.set(student.id, {
+        id: student.id,
+        name: student.name,
+        admissionNo: student.admissionNo,
+        avatar: student.avatar,
+        gender: student.gender,
+        class: student.class,
+        section: student.section || '',
+        roll: student.status === 'Graduated' ? latestRecordByStudent.get(student.id)?.roll ?? student.roll : student.roll,
+        status: student.status === 'Graduated' ? 'Graduated' : 'Enrolled',
+      });
+    }
 
-    const recordKeys = new Set(records.map((r: any) => `${r.student.id}:${r.class}:${r.section || ''}`));
-    const currentMapped = current
-      .filter((s: any) => !recordKeys.has(`${s.id}:${s.class}:${s.section || ''}`))
-      .map((s: any) => ({ ...s, status: 'Enrolled' }));
+    const students = [...rowsByStudent.values()].sort((a, b) =>
+      a.class.localeCompare(b.class)
+      || a.section.localeCompare(b.section)
+      || (a.roll ?? 0) - (b.roll ?? 0)
+      || a.name.localeCompare(b.name),
+    );
 
-    res.json({ years, students: [...mapped, ...currentMapped] });
+    res.json({ years, students });
   } catch (error: any) {
     console.error('Error fetching promotion archive:', error);
     res.status(500).json({ error: 'Failed to fetch promotion archive', details: error.message });
@@ -2155,6 +2543,8 @@ app.post('/exams/:id/weight', authMiddleware, checkRole(['Admin']), async (req: 
 app.get('/exams/:examId/attendance/classes', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const { examId } = req.params;
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
     // Get exam schedules for this exam grouped by class
     const schedules = await prisma.examSchedule.findMany({
@@ -2165,33 +2555,43 @@ app.get('/exams/:examId/attendance/classes', authMiddleware, checkRole(['Admin']
       },
     });
 
-    // Get unique classes from schedules with their sections
+    // Keep only scheduled sections that have students enrolled for this exam year.
     const classSectionsMap = new Map<string, Set<string>>();
     schedules.forEach(schedule => {
-      if (schedule.classId) {
-        const className = schedule.class?.name || schedule.classId;
-        if (!classSectionsMap.has(className)) {
-          classSectionsMap.set(className, new Set());
+      if (schedule.class?.name && schedule.class.section != null) {
+        if (!classSectionsMap.has(schedule.class.name)) {
+          classSectionsMap.set(schedule.class.name, new Set());
         }
-        classSectionsMap.get(className)!.add(schedule.classId);
+        classSectionsMap.get(schedule.class.name)!.add(schedule.class.section);
       }
     });
 
-    // Get students count per class/section from schedules
-    const classData = await Promise.all(
-      Array.from(classSectionsMap.entries()).map(async ([className, classIds]) => {
-        const sections = Array.from(classIds);
-        const students = await prisma.student.findMany({
-          where: { class: className, status: ACTIVE_STUDENT_STATUS },
-          select: { section: true },
-          distinct: ['section'],
-        });
-        return {
-          name: className,
-          sections: students.map(s => s.section),
-        };
-      })
+    const students = await prisma.student.findMany({
+      select: { id: true, academicYear: true, class: true, section: true, roll: true },
+    });
+    const records = await prisma.studentAcademicRecord.findMany({
+      where: { studentId: { in: students.map((s) => s.id) } },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const recordsByStudent = new Map<string, typeof records>();
+    for (const record of records) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
+    }
+    const enrolledSections = new Set(
+      students.flatMap((student) => {
+        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+        return enrollment ? [`${enrollment.class}||${enrollment.section ?? ''}`] : [];
+      }),
     );
+    const classData = [...classSectionsMap.entries()]
+      .map(([name, sections]) => ({
+        name,
+        sections: [...sections].filter((section) => enrolledSections.has(`${name}||${section}`)),
+      }))
+      .filter((entry) => entry.sections.length > 0);
 
     res.json(classData);
   } catch (error: any) {
@@ -2205,12 +2605,14 @@ app.get('/exams/:examId/attendance', authMiddleware, checkRole(['Admin']), async
   try {
     const { examId } = req.params;
     const { subjectId, class: className, section, date } = req.query as any;
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
     // Get exam schedules for this exam (to know which subjects/dates)
     const schedules = await prisma.examSchedule.findMany({
       where: { 
         examId,
-        ...(className && { class: { name: className } }),
+        ...(className && { class: { name: className, ...(section && { section }) } }),
       },
       include: { subject: true },
     });
@@ -2236,14 +2638,31 @@ app.get('/exams/:examId/attendance', authMiddleware, checkRole(['Admin']), async
       include: { student: true, subject: true },
     });
 
-    // Get students for the selected class/section (on-roll only)
-    let students: any[] = [];
-    if (className && section) {
-      students = await prisma.student.findMany({
-        where: { class: className, section, status: ACTIVE_STUDENT_STATUS },
-        orderBy: { roll: 'asc' },
-      });
+    // Resolve the exam-year roster, not the student's mutable current class.
+    const currentStudents = await prisma.student.findMany({
+      orderBy: { roll: 'asc' },
+    });
+    const records = await prisma.studentAcademicRecord.findMany({
+      where: { studentId: { in: currentStudents.map((s) => s.id) } },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const recordsByStudent = new Map<string, typeof records>();
+    for (const record of records) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
     }
+    const students = currentStudents
+      .map((student) => {
+        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+        return enrollment
+          ? { ...student, class: enrollment.class, section: enrollment.section ?? '', roll: enrollment.roll ?? student.roll }
+          : null;
+      })
+      .filter((student): student is NonNullable<typeof student> =>
+        !!student && (!className || student.class === className) && (!section || student.section === section),
+      );
 
     // Build response with all students and their attendance status
     const studentAttendance = students.map(student => {
@@ -2308,21 +2727,46 @@ app.post('/exams/:examId/attendance/save', authMiddleware, checkRole(['Admin']),
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
     const records = parsed.data;
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
-    // Only on-roll students may be marked. Inactive/graduated students are
-    // dropped here so they cannot be recorded as absent for the exam.
-    const eligibleStudents = await prisma.student.findMany({
-      where: { id: { in: [...new Set(records.map((r) => r.studentId))] }, status: ACTIVE_STUDENT_STATUS },
-      select: { id: true },
-    });
-    const eligibleIds = new Set(eligibleStudents.map((s) => s.id));
+    const submittedIds = [...new Set(records.map((r) => r.studentId))];
+    const [submittedStudents, academicRecords] = await Promise.all([
+      prisma.student.findMany({
+        where: { id: { in: submittedIds } },
+        select: { id: true, status: true, academicYear: true, class: true, section: true, roll: true },
+      }),
+      prisma.studentAcademicRecord.findMany({
+        where: { studentId: { in: submittedIds } },
+        select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+    ]);
+    const recordsByStudent = new Map<string, typeof academicRecords>();
+    for (const record of academicRecords) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
+    }
+    const eligibleIds = new Set(
+      submittedStudents
+        .filter((student) => {
+          const studentRecords = recordsByStudent.get(student.id) ?? [];
+          const enrollment = enrollmentForAcademicYear(student, studentRecords, exam.academicYear);
+          const hasHistoricalEnrollment = studentRecords.some(
+            (record) => normalizeAcademicYear(record.academicYear) === normalizeAcademicYear(exam.academicYear),
+          );
+          return !!enrollment && (hasHistoricalEnrollment || student.status === ACTIVE_STUDENT_STATUS);
+        })
+        .map((student) => student.id),
+    );
     const activeRecords = records.filter((r) => eligibleIds.has(r.studentId));
     const rejectedInactive = records
       .filter((r) => !eligibleIds.has(r.studentId))
       .map((r) => ({ studentId: r.studentId, subjectId: r.subjectId, date: r.date }));
     if (activeRecords.length === 0) {
       return res.status(400).json({
-        error: 'No active students in the submitted records. Attendance cannot be recorded for inactive or graduated students.',
+        error: `No students enrolled for academic year ${exam.academicYear} in the submitted records.`,
         invalid: rejectedInactive,
       });
     }
@@ -2430,27 +2874,37 @@ app.get('/exams/:examId/attendance/report', authMiddleware, checkRole(['Admin'])
   try {
     const { examId } = req.params;
     const { class: className, section } = req.query as any;
+    const exam = await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } });
+    if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
-    // Build student filter. Restricted to on-roll students so inactive /
-    // graduated students never show up in the exam attendance report or drag
-    // the overall attendance rate down.
-    const studentFilter: any = { status: ACTIVE_STUDENT_STATUS };
-    if (className) studentFilter.class = className;
-    if (section) studentFilter.section = section;
-
-    // Get all attendance for this exam
-    const attendances = await prisma.examAttendance.findMany({
-      where: {
-        examId,
-        student: studentFilter,
-      },
-      include: { student: true, subject: true },
-    });
-
-    // Get all students
-    const students = await prisma.student.findMany({
-      where: studentFilter,
+    const currentStudents = await prisma.student.findMany({
       orderBy: { roll: 'asc' },
+    });
+    const records = await prisma.studentAcademicRecord.findMany({
+      where: { studentId: { in: currentStudents.map((s) => s.id) } },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const recordsByStudent = new Map<string, typeof records>();
+    for (const record of records) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
+    }
+    const students = currentStudents
+      .map((student) => {
+        const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+        return enrollment
+          ? { ...student, class: enrollment.class, section: enrollment.section ?? '', roll: enrollment.roll ?? student.roll }
+          : null;
+      })
+      .filter((student): student is NonNullable<typeof student> =>
+        !!student && (!className || student.class === className) && (!section || student.section === section),
+      );
+    const studentIds = students.map((student) => student.id);
+    const attendances = await prisma.examAttendance.findMany({
+      where: { examId, studentId: { in: studentIds } },
+      include: { student: true, subject: true },
     });
 
     // Calculate stats per student
@@ -2723,20 +3177,36 @@ app.post('/results/bulk', authMiddleware, checkRole(['Admin', 'Teacher']), async
   const { examId, subjectId, marks } = parsed.data;
 
   // Fetch Grading System, Exam Schedules, Exam details, and Students
-  const [exam, schedules, existingResults] = await Promise.all([
+  const [exam, schedules, existingResults, subjectAttendances] = await Promise.all([
     prisma.exam.findUnique({ where: { id: examId } }),
     prisma.examSchedule.findMany({ where: { examId, subjectId }, include: { class: true } }),
     prisma.result.findMany({
       where: { examId, subjectId }
-    })
+    }),
+    prisma.examAttendance.findMany({ where: { examId, subjectId }, select: { studentId: true } }),
   ]);
-  const studentIdsInScope = [...new Set([...marks.map(m => m.studentId), ...existingResults.map(r => r.studentId)])];
+  if (!exam) return res.status(404).json({ error: 'Exam not found' });
+
+  const studentIdsInScope = [...new Set([
+    ...marks.map(m => m.studentId),
+    ...existingResults.map(r => r.studentId),
+    ...subjectAttendances.map(a => a.studentId),
+  ])];
   const students = await prisma.student.findMany({
     where: { id: { in: studentIdsInScope } },
-    select: { id: true, class: true, section: true }
+    select: { id: true, class: true, section: true, roll: true, academicYear: true }
   });
-
-  if (!exam) return res.status(404).json({ error: 'Exam not found' });
+  const academicRecords = await prisma.studentAcademicRecord.findMany({
+    where: { studentId: { in: studentIdsInScope } },
+    select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  const recordsByStudent = new Map<string, typeof academicRecords>();
+  for (const record of academicRecords) {
+    const records = recordsByStudent.get(record.studentId) ?? [];
+    records.push(record);
+    recordsByStudent.set(record.studentId, records);
+  }
 
   // Check if exam is published (prevent editing)
   if (exam.status === 'Published') {
@@ -2758,11 +3228,27 @@ app.post('/results/bulk', authMiddleware, checkRole(['Admin', 'Teacher']), async
   const defaultGrading = gradingByType.get(exam.typeId ?? '') || [];
   const grading = defaultGrading; // keep for backwards compat
 
-  const studentMap = new Map(students.map(s => [s.id, s]));
+  const studentMap = new Map<string, (typeof students)[number]>();
+  const enrollmentFoundByStudent = new Map<string, boolean>();
+  for (const s of students) {
+    const enrollment = enrollmentForAcademicYear(s, recordsByStudent.get(s.id) ?? [], exam.academicYear);
+    enrollmentFoundByStudent.set(s.id, !!enrollment);
+    studentMap.set(s.id, {
+      ...s,
+      class: enrollment?.class ?? s.class,
+      section: enrollment?.section ?? s.section,
+      roll: enrollment?.roll ?? s.roll,
+    });
+  }
 
   // STRICT COMPONENT VALIDATION - Check each student's marks against schedule configuration
   for (const m of marks) {
     const student = studentMap.get(m.studentId);
+    if (student && !enrollmentFoundByStudent.get(m.studentId)) {
+      return res.status(400).json({
+        error: `No enrollment record found for student ${m.studentId} in academic year ${exam.academicYear}`,
+      });
+    }
     const studentClass = student?.class;
     const studentSection = student?.section;
     const schedule = schedules.find(s => s.class?.name === studentClass && s.class?.section === studentSection && s.subjectId === subjectId)
@@ -2894,26 +3380,11 @@ app.post('/results/bulk', authMiddleware, checkRole(['Admin', 'Teacher']), async
     existingByClass.get(c)!.push(r.totalMarks);
   }
 
-  const involvedClassKeys = new Set<string>([
-    ...existingByClass.keys(),
-    ...students.map(s => classKey(s.class, s.section)),
-  ]);
   const classStudentIdsByKey = new Map<string, string[]>();
-  if (involvedClassKeys.size > 0) {
-    const classStudents = await prisma.student.findMany({
-      where: {
-        OR: [...involvedClassKeys].map(key => {
-          const [cls, section] = key.split('||');
-          return { class: cls, section };
-        }),
-      },
-      select: { id: true, class: true, section: true },
-    });
-    for (const st of classStudents) {
-      const key = classKey(st.class, st.section);
-      if (!classStudentIdsByKey.has(key)) classStudentIdsByKey.set(key, []);
-      classStudentIdsByKey.get(key)!.push(st.id);
-    }
+  for (const st of studentMap.values()) {
+    const key = classKey(st.class, st.section);
+    if (!classStudentIdsByKey.has(key)) classStudentIdsByKey.set(key, []);
+    classStudentIdsByKey.get(key)!.push(st.id);
   }
 
   // Build the highest marks per class, then update all results in ONE transaction
@@ -3166,10 +3637,40 @@ async function buildExamReport(examId: string) {
   // Exam attendance is authoritative for absence. Merge it into the result set
   // so students marked absent appear with an ABSENT result even if marks were
   // never saved for that subject.
-  const results: any[] = rawResults;
+  const studentIds = [...new Set([
+    ...rawResults.map((r: any) => r.studentId),
+    ...absentAttendances.map((a: any) => a.studentId),
+  ])];
+  const academicRecords = await prisma.studentAcademicRecord.findMany({
+    where: { studentId: { in: studentIds } },
+    select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  const recordsByStudent = new Map<string, typeof academicRecords>();
+  for (const record of academicRecords) {
+    const records = recordsByStudent.get(record.studentId) ?? [];
+    records.push(record);
+    recordsByStudent.set(record.studentId, records);
+  }
+  const studentForExamYear = (student: any) => {
+    if (!student) return student;
+    const enrollment = enrollmentForAcademicYear(
+      student,
+      recordsByStudent.get(student.id) ?? [],
+      exam.academicYear,
+    );
+    return enrollment
+      ? { ...student, class: enrollment.class, section: enrollment.section ?? '', roll: enrollment.roll ?? student.roll }
+      : { ...student, class: null, section: null, roll: null, enrollmentMissing: true };
+  };
+  const results: any[] = rawResults.map((r: any) => ({ ...r, student: studentForExamYear(r.student) }));
+  const examAbsentAttendances = absentAttendances.map((a: any) => ({
+    ...a,
+    student: studentForExamYear(a.student),
+  }));
   const resultKeys = new Set(results.map((r: any) => `${r.studentId}|${r.subjectId}`));
   const absentKeys = new Set<string>();
-  for (const attendance of absentAttendances) {
+  for (const attendance of examAbsentAttendances) {
     const key = `${attendance.studentId}|${attendance.subjectId}`;
     absentKeys.add(key);
     if (!resultKeys.has(key)) {
@@ -3363,9 +3864,13 @@ function rankStudents(list: any[]) {
 app.get('/results/overview', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     let { examId, academicYear } = req.query as any;
+    if (academicYear) {
+      academicYear = normalizeAcademicYear(String(academicYear));
+      if (!academicYear) return res.status(400).json({ error: 'A valid academicYear is required.' });
+    }
     if (!examId) {
       const fallback = await prisma.exam.findFirst({
-        where: academicYear ? { academicYear } : {},
+        where: academicYear ? { academicYear: { in: academicYearAliases(academicYear) } } : {},
         orderBy: { startDate: 'desc' }
       });
       examId = fallback?.id;
@@ -3563,7 +4068,7 @@ function resultStatusAdvance(from: string, to: string): boolean {
 // then average across those exams. Used for the 'WeightedAcademicScore' rank mode.
 async function weightedAcademicScoreMap(academicYear: string): Promise<Map<string, number>> {
   const exams = await prisma.exam.findMany({
-    where: { academicYear, weight: { gt: 0 }, status: { in: ['Finalized', 'Published'] } },
+    where: { academicYear: { in: academicYearAliases(academicYear) }, weight: { gt: 0 }, status: { in: ['Finalized', 'Published'] } },
     orderBy: { startDate: 'asc' }
   });
   const acc = new Map<string, { sum: number; totalW: number }>();
@@ -4234,7 +4739,7 @@ async function buildStudentReportCard(examId: string, studentId: string, userEma
       mcq: r.mcq,
       practical: r.practical,
       total: r.totalMarks,
-      fullMarks: report.subjectFullMarksByClass.get(r.subjectId)?.get(classSectionKey(student?.class, student?.section))
+      fullMarks: report.subjectFullMarksByClass.get(r.subjectId)?.get(classSectionKey(agg.class, agg.section))
         ?? report.subjectDefaultFullMarks.get(r.subjectId)
         ?? 100,
       grade: r.grade || '',
@@ -4250,13 +4755,21 @@ async function buildStudentReportCard(examId: string, studentId: string, userEma
   const position = clsRanked.find((s: any) => s.studentId === studentId)?.rank ?? 0;
 
   // Attendance percentage.
-  const attendance = await prisma.attendance.findMany({ where: { studentId } });
+  const { start: attendanceStart, end: attendanceEnd } = academicYearRange(
+  report.exam.academicYear,
+  await getAcademicYearStartMonth(prisma),
+  );
+  const attendance = attendanceStart && attendanceEnd
+  ? await prisma.attendance.findMany({
+      where: { studentId, date: { gte: attendanceStart, lt: attendanceEnd } },
+    })
+  : [];
   const present = attendance.filter((a) => normalizeAttendanceStatus(a.status) === 'Present').length;
   const attendancePct = attendance.length ? Math.round((present / attendance.length) * 100) : 0;
 
   return {
     institute: { name: institute?.name, logo: institute?.logo, address: institute?.address, phone: institute?.phone, email: institute?.email, targetLine: institute?.targetLine },
-    student: { id: student?.id, name: student?.name, admissionNo: student?.admissionNo, avatar: student?.avatar, roll: student?.roll, class: student?.class, section: student?.section },
+    student: { id: student?.id, name: student?.name, admissionNo: student?.admissionNo, avatar: student?.avatar, roll: agg.roll, class: agg.class, section: agg.section },
     exam: { id: report.exam.id, name: report.exam.name, academicYear: report.exam.academicYear, type: report.exam.type?.name || '' },
     rows,
     totals: {
@@ -4303,6 +4816,10 @@ app.get('/teacher/results/my', authMiddleware, checkRole(['Teacher']), async (re
     if (!teacher) return res.status(404).json({ error: 'Teacher not found' });
 
     const examId = typeof req.query.examId === 'string' ? req.query.examId : '';
+    const reportExam = examId
+      ? await prisma.exam.findUnique({ where: { id: examId }, select: { id: true, academicYear: true } })
+      : null;
+    if (examId && !reportExam) return res.status(404).json({ error: 'Exam not found' });
 
     // Resolve assigned (class, subject) pairs.
     const pairs = await prisma.classSubjectTeacher.findMany({
@@ -4329,7 +4846,7 @@ app.get('/teacher/results/my', authMiddleware, checkRole(['Teacher']), async (re
       const out = [];
       for (const p of assignedPairs) {
         const students = await prisma.student.findMany({
-          where: { class: p.className, section: p.section },
+          where: { class: p.className, section: p.section, status: ACTIVE_STUDENT_STATUS },
           select: { id: true }
         });
         const results = await prisma.result.findMany({
@@ -4358,13 +4875,50 @@ app.get('/teacher/results/my', authMiddleware, checkRole(['Teacher']), async (re
     // Per-student marks for a requested (exam, subject) pair.
     const subjects = await prisma.subject.findMany({ select: { id: true, name: true } });
     const subjectName = new Map(subjects.map((s) => [s.id, s.name]));
+    const currentStudents = reportExam
+      ? await prisma.student.findMany({
+          select: { id: true, name: true, admissionNo: true, avatar: true, academicYear: true, class: true, section: true, roll: true },
+        })
+      : [];
+    const enrollmentRecords = currentStudents.length
+      ? await prisma.studentAcademicRecord.findMany({
+          where: { studentId: { in: currentStudents.map((s) => s.id) } },
+          select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+          orderBy: { createdAt: 'asc' },
+        })
+      : [];
+    const recordsByStudent = new Map<string, typeof enrollmentRecords>();
+    for (const record of enrollmentRecords) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
+    }
+    const examRoster = reportExam
+      ? currentStudents.flatMap((student) => {
+          const enrollment = enrollmentForAcademicYear(
+            student,
+            recordsByStudent.get(student.id) ?? [],
+            reportExam.academicYear,
+          );
+          return enrollment
+            ? [{
+                ...student,
+                class: enrollment.class,
+                section: enrollment.section ?? '',
+                roll: enrollment.roll ?? student.roll,
+              }]
+            : [];
+        })
+      : [];
     const out = [];
     for (const p of assignedPairs) {
-      const students = await prisma.student.findMany({
-        where: { class: p.className, section: p.section },
-        orderBy: { roll: 'asc' },
-        select: { id: true, name: true, roll: true, avatar: true, admissionNo: true }
-      });
+      const students = reportExam
+        ? examRoster.filter((student) => student.class === p.className && student.section === p.section)
+        : await prisma.student.findMany({
+            where: { class: p.className, section: p.section },
+            orderBy: { roll: 'asc' },
+            select: { id: true, name: true, roll: true, avatar: true, admissionNo: true }
+          });
       const [results, absentAttendances] = await Promise.all([
         prisma.result.findMany({
           where: { examId, subjectId: p.subjectId, studentId: { in: students.map((s) => s.id) } }
@@ -5467,7 +6021,8 @@ app.post('/institute', authMiddleware, checkRole(['Admin']), async (req: Request
     address: z.string().optional(),
     country: z.string().optional(),
     currency: z.string().optional(),
-    dueDay: z.number().int().min(1).max(31).optional()
+    dueDay: z.number().int().min(1).max(31).optional(),
+    academicYearStartMonth: z.number().int().min(1).max(12).optional(),
   });
 
   const parsed = schema.safeParse(req.body);
@@ -5777,7 +6332,9 @@ app.get('/classes', authMiddleware, checkRole(['Admin']), async (_req: Request, 
   });
   const counts = await Promise.all(
     classes.map(async (c) => {
-      const count = await prisma.student.count({ where: { class: c.name, section: c.section } });
+      const count = await prisma.student.count({
+        where: { class: c.name, section: c.section, status: ACTIVE_STUDENT_STATUS },
+      });
       return { ...c, teacher: c.teacher?.name ?? '', students: count };
     })
   );
@@ -6030,7 +6587,9 @@ app.post('/classes', authMiddleware, checkRole(['Admin']), async (req: Request, 
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
   const cls = await prisma.schoolClass.create({ data: parsed.data });
-  const students = await prisma.student.count({ where: { class: cls.name, section: cls.section } });
+  const students = await prisma.student.count({
+    where: { class: cls.name, section: cls.section, status: ACTIVE_STUDENT_STATUS },
+  });
   res.status(201).json({ ...cls, students });
 });
 
@@ -6044,7 +6603,9 @@ app.put('/classes/:id', authMiddleware, checkRole(['Admin']), async (req: Reques
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
   const cls = await prisma.schoolClass.update({ where: { id }, data: parsed.data });
-  const students = await prisma.student.count({ where: { class: cls.name, section: cls.section } });
+  const students = await prisma.student.count({
+    where: { class: cls.name, section: cls.section, status: ACTIVE_STUDENT_STATUS },
+  });
   res.json({ ...cls, students });
 });
 
@@ -7219,6 +7780,13 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
     console.error('Package not found:', packageId);
     return res.status(404).json({ error: 'Admission package not found', packageId });
   }
+  const rawStudentAcademicYear = student.academicYear?.trim() || pkg.session?.trim() || '';
+  const studentAcademicYear = rawStudentAcademicYear
+    ? normalizeAcademicYear(rawStudentAcademicYear)
+    : '';
+  if (rawStudentAcademicYear && !studentAcademicYear) {
+    return res.status(400).json({ error: 'Invalid academic year. Use YYYY-YY, YYYY-YYYY, or YYYY.' });
+  }
 
   // Store the real admission date so admission-month proration (monthly fees)
   // is calculated from the date the student joined, not the server time.
@@ -7265,7 +7833,8 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
           where: {
             class: className,
             section: resolvedSection,
-            roll: student.roll
+            roll: student.roll,
+            status: ACTIVE_STUDENT_STATUS,
           },
           select: { id: true }
         });
@@ -7299,7 +7868,7 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
         section: resolvedSection,
         shift: student.shift,
         roll: student.roll || 0,
-        academicYear: student.academicYear || pkg.session,
+        academicYear: studentAcademicYear,
         fatherName: guardian.fatherName,
         motherName: guardian.motherName,
         guardianPhone: guardian.guardianPhone,
@@ -7398,7 +7967,7 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
        });
 
         // 4. Create Invoice (for backward compatibility)
-        const admissionAcademicYear = academicYearForDate(admissionDate);
+        const admissionAcademicYear = academicYearForDate(admissionDate, await getAcademicYearStartMonth(prisma));
         const { invoiceNo } = await nextInvoiceNumber(tx, admissionAcademicYear);
         const invoice = await tx.invoice.create({
           data: {
@@ -7570,7 +8139,7 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
         );
       }
 
-      const academicYear = invoice.academicYear ?? academicYearForDate(new Date());
+      const academicYear = invoice.academicYear ?? academicYearForDate(new Date(), await getAcademicYearStartMonth(tx));
       const { paymentNo } = await nextPaymentNumber(tx, academicYear);
 
       const payment = await tx.payment.create({
@@ -9468,7 +10037,9 @@ app.get('/teacher/dashboard', authMiddleware, checkRole(['Teacher']), async (req
         id: cls.id,
         name: cls.name,
         section: cls.section,
-        studentCount: await prisma.student.count({ where: { class: cls.name, section: cls.section } }),
+        studentCount: await prisma.student.count({
+          where: { class: cls.name, section: cls.section, status: ACTIVE_STUDENT_STATUS },
+        }),
         isClassTeacher: true
       }))
     );
@@ -9563,7 +10134,9 @@ async function teacherScopeClasses(teacher: any, scope: 'attendance' | 'marks') 
       id: cls.id,
       name: cls.name,
       section: cls.section,
-      studentCount: await prisma.student.count({ where: { class: cls.name, section: cls.section } }),
+      studentCount: await prisma.student.count({
+        where: { class: cls.name, section: cls.section, status: ACTIVE_STUDENT_STATUS },
+      }),
       isClassTeacher: classTeacherIds.has(cls.id)
     }))
   );
@@ -10386,10 +10959,26 @@ app.get('/teacher/marks', authMiddleware, checkRole(['Teacher']), async (req: Re
     });
     if (!classInfo) return res.status(404).json({ error: 'Class not found' });
 
-    const students = await prisma.student.findMany({
-      where: { class: classInfo.name, section: classInfo.section },
-      select: { id: true },
-      orderBy: { roll: 'asc' }
+    const exam = await prisma.exam.findUnique({
+      where: { id: String(examId) },
+      select: { id: true, academicYear: true },
+    });
+    if (!exam) return res.status(404).json({ error: 'Exam not found' });
+    const currentStudents = await prisma.student.findMany({ orderBy: { roll: 'asc' } });
+    const records = await prisma.studentAcademicRecord.findMany({
+      where: { studentId: { in: currentStudents.map((s) => s.id) } },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const recordsByStudent = new Map<string, typeof records>();
+    for (const record of records) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
+    }
+    const students = currentStudents.filter((student) => {
+      const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+      return enrollment?.class === classInfo.name && (enrollment.section ?? '') === classInfo.section;
     });
     const studentIds = students.map((s: any) => s.id);
     if (studentIds.length === 0) return res.json({ marks: [] });
@@ -10474,19 +11063,37 @@ app.post('/teacher/marks', authMiddleware, checkRole(['Teacher']), async (req: R
     if (!classInfo) {
       return res.status(404).json({ error: 'Class not found' });
     }
-    const classStudents = await prisma.student.findMany({
-      where: { class: classInfo.name, section: classInfo.section },
-      select: { id: true }
+    const exam = await prisma.exam.findUnique({
+      where: { id: String(examId) },
+      select: { id: true, typeId: true, status: true, academicYear: true },
     });
-    const classStudentIds = new Set(classStudents.map((s: any) => s.id));
-    if ((marks as any[]).some((m: any) => !classStudentIds.has(m.studentId))) {
-      return res.status(403).json({ error: 'One or more students are not in this class' });
-    }
-
-    const exam = await prisma.exam.findUnique({ where: { id: String(examId) }, select: { id: true, typeId: true, status: true } });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
     if (exam.status === 'Published') {
       return res.status(403).json({ error: 'Cannot edit marks for published results. Unpublish the exam first.' });
+    }
+
+    const allStudents = await prisma.student.findMany({ select: { id: true, class: true, section: true, roll: true, academicYear: true } });
+    const academicRecords = await prisma.studentAcademicRecord.findMany({
+      where: { studentId: { in: allStudents.map((s) => s.id) } },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const recordsByStudent = new Map<string, typeof academicRecords>();
+    for (const record of academicRecords) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
+    }
+    const classStudentIds = new Set(
+      allStudents
+        .filter((student) => {
+          const enrollment = enrollmentForAcademicYear(student, recordsByStudent.get(student.id) ?? [], exam.academicYear);
+          return enrollment?.class === classInfo.name && (enrollment.section ?? '') === classInfo.section;
+        })
+        .map((student) => student.id),
+    );
+    if ((marks as any[]).some((m: any) => !classStudentIds.has(m.studentId))) {
+      return res.status(403).json({ error: 'One or more students are not enrolled in this class for the exam year' });
     }
 
     const resolvedSubjectIds = Array.from(new Set((marks as any[])
@@ -11007,20 +11614,48 @@ app.get('/student/results', authMiddleware, authMiddleware, checkRole(['Student'
       }
     }
 
-    const classmates = await prisma.student.findMany({
-      where: { class: student.class, section: student.section },
-      select: { id: true },
+    const allStudents = await prisma.student.findMany({
+      select: { id: true, academicYear: true, class: true, section: true, roll: true },
     });
-    const classmateIds = classmates.map((c) => c.id);
+    const enrollmentRecords = await prisma.studentAcademicRecord.findMany({
+      where: { studentId: { in: allStudents.map((s) => s.id) } },
+      select: { studentId: true, academicYear: true, class: true, section: true, roll: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    const recordsByStudent = new Map<string, typeof enrollmentRecords>();
+    for (const record of enrollmentRecords) {
+      const studentRecords = recordsByStudent.get(record.studentId) ?? [];
+      studentRecords.push(record);
+      recordsByStudent.set(record.studentId, studentRecords);
+    }
+    const recordsForStudent = recordsByStudent.get(student.id) ?? [];
 
     const round2 = (n: number) => Math.round(n * 100) / 100;
 
     const exams: Array<{ id: string; name: string; resultData: any[]; overall: { totalMarks: number; fullMarks: number; percentage: number; grade: string; gpa: number; rank: number; passed: boolean; isAbsent: boolean; hasAbsence: boolean } }> = [];
     for (const [examId, list] of byExam.entries()) {
+      const examYear = list[0].exam.academicYear;
+      const studentEnrollment = enrollmentForAcademicYear(student, recordsForStudent, examYear);
+      const examClass = studentEnrollment?.class ?? null;
+      const examSection = studentEnrollment?.section ?? null;
+      const classmateIds = allStudents
+        .filter((classmate) => {
+          const enrollment = enrollmentForAcademicYear(
+            classmate,
+            recordsByStudent.get(classmate.id) ?? [],
+            examYear,
+          );
+          return !!studentEnrollment
+            && enrollment?.class === examClass
+            && (enrollment.section ?? '') === (examSection ?? '');
+        })
+        .map((classmate) => classmate.id);
       const examSchedules = schedules.filter((s) => s.examId === examId);
       const rowIsAbsent = (r: any) => !!r.isAbsent || r.grade === 'ABSENT';
       const rows = list.map((r) => {
-        const sc = examSchedules.find((s) => s.subjectId === r.subjectId && s.class?.name === student.class);
+        const sc = examSchedules.find((s) =>
+          s.subjectId === r.subjectId && s.class?.name === examClass && s.class.section === examSection,
+        );
         const hasMcq = Number(sc?.mcqFullMarks ?? 0) > 0 || Number(r.mcq) > 0;
         return {
           id: r.id,
@@ -11045,7 +11680,9 @@ app.get('/student/results', authMiddleware, authMiddleware, checkRole(['Student'
       let gpSum = 0, gpCount = 0, creditSum = 0, failed = false, hasAbsence = false;
       for (const r of list) {
         if (rowIsAbsent(r)) { hasAbsence = true; continue; }
-        const sc = examSchedules.find((s) => s.subjectId === r.subjectId && s.class?.name === student.class);
+        const sc = examSchedules.find((s) =>
+          s.subjectId === r.subjectId && s.class?.name === examClass && s.class.section === examSection,
+        );
         fullMarks += Number(sc?.fullMarks ?? 100);
         const ch = Number(sc?.subject?.creditHours ?? 1) || 1;
         if (r.gp != null) { gpSum += r.gp * ch; gpCount++; creditSum += ch; }

@@ -995,6 +995,7 @@ model Institute {
   currency   String   @default("USD")
   // Day of the month monthly invoices fall due (clamped to the month's last day).
   dueDay     Int      @default(10)
+  academicYearStartMonth Int @default(7)
   // Weekly closure days used when computing school working days (leave system).
   // Configurable from Settings; empty array means every day is a working day.
   weeklyOffDays String[] @default(["Friday", "Saturday"])
@@ -1020,6 +1021,8 @@ model StudentAcademicRecord {
   section      String?
   roll         Int?
   status       String // 'Promoted' | 'Graduated' | 'Retained'
+  closedFeeOverrideIds String[] @default([])
+  feeOverridesClosedUntil DateTime?
   startDate    DateTime?
   endDate      DateTime?
   createdAt    DateTime  @default(now())
@@ -1028,6 +1031,7 @@ model StudentAcademicRecord {
 
   @@index([studentId])
   @@index([academicYear])
+  @@index([studentId, academicYear])
 }
 
 model RoutineEntry {
