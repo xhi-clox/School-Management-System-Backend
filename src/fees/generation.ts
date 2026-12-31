@@ -13,6 +13,7 @@ import {
   checkDuplicate,
   findActiveOverride,
   computeCharge,
+  isBillingPeriodBeforeAdmission,
   pickActiveOverride,
   toOverrideInput,
   type AmountSource,
@@ -51,7 +52,7 @@ export interface PreviewRow {
   totalDays: number | null;
 }
 
-/** A student not billed this month because their admission setting starts fees next month. */
+/** A student not billed because their admission date or policy makes this month ineligible. */
 export interface DeferredRow {
   studentId: string;
   studentName: string;
@@ -102,7 +103,7 @@ export interface GenerationPreview {
   missingAssignments: number;
   /** Students excluded because they are not Active. */
   inactive: number;
-  /** Students whose admission-month billing is deferred to next month. */
+  /** Students not billed because they were not admitted yet or their policy defers billing. */
   deferred: number;
   totalAmount: number;
   students: PreviewRow[];
@@ -225,8 +226,9 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
   // className + section -> SchoolClass.id
   const classIdByKey = new Map<string, string>();
   for (const row of classRows) {
-    classIdByKey.set(`${row.name}::${row.section}`, row.id);
-    if (!classRows.some((r) => r.name === row.name && r.section !== row.section)) {
+    const section = row.section ?? '';
+    classIdByKey.set(`${row.name}::${section}`, row.id);
+    if (!classRows.some((r) => r.name === row.name && (r.section ?? '') !== section)) {
       // Fallback for students whose section no longer matches a class row.
       classIdByKey.set(`${row.name}::*`, row.id);
     }
@@ -302,6 +304,14 @@ export async function buildGenerationPreview(db: Db, request: GenerationRequest)
           category.frequency === 'once'
             ? `Already has a one-time ${category.name} charge (${existing.billingPeriod}).`
             : `Already has a ${category.name} record for ${request.billingPeriod}.`,
+      });
+      continue;
+    }
+
+    if (isBillingPeriodBeforeAdmission(student.admissionDate, request.billingPeriod)) {
+      deferredRows.push({
+        ...base,
+        reason: `Not billed: the student was admitted after ${request.billingPeriod}.`,
       });
       continue;
     }

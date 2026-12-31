@@ -53,6 +53,88 @@ class HttpError extends Error {
   }
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function hashAdmissionRequest(value: unknown): string {
+  return crypto.createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+async function loadAdmissionResult(
+  db: PrismaClient | Prisma.TransactionClient,
+  request: { studentId: string; feeRecordId: string; invoiceId: string },
+) {
+  const [student, admissionFeeRecord, invoice] = await Promise.all([
+    db.student.findUnique({ where: { id: request.studentId } }),
+    db.feeRecord.findUnique({ where: { id: request.feeRecordId } }),
+    db.invoice.findUnique({ where: { id: request.invoiceId }, include: { items: true } }),
+  ]);
+  if (!student || !admissionFeeRecord || !invoice) {
+    throw new HttpError(409, 'The records for this admission request are no longer available.');
+  }
+  return { student, admissionFeeRecord, invoice };
+}
+
+async function syncAdmissionPaymentState(tx: Prisma.TransactionClient, studentId: string) {
+  const student = await tx.student.findUnique({
+    where: { id: studentId },
+    select: { status: true, admissionStatus: true },
+  });
+  if (!student || student.admissionStatus === 'exempted') return;
+
+  const admissionCategory = await tx.feeCategory.findUnique({
+    where: { code: 'ADMISSION' },
+    select: { id: true },
+  });
+  const admissionRecords = admissionCategory
+    ? await tx.feeRecord.findMany({
+        where: { studentId, categoryId: admissionCategory.id, status: { not: 'voided' } },
+        select: { id: true, amount: true },
+      })
+    : [];
+  const invoiceClauses: Prisma.InvoiceWhereInput[] = [{ type: { in: ['admission', 'package_fee'] } }];
+  if (admissionRecords.length > 0) {
+    invoiceClauses.push({ migrationFeeRecordId: { in: admissionRecords.map((record) => record.id) } });
+  }
+  const invoices = await tx.invoice.findMany({
+    where: { studentId, status: { not: 'voided' }, OR: invoiceClauses },
+    select: {
+      totalAmount: true,
+      payments: { select: { amount: true, status: true } },
+    },
+  });
+  if (invoices.length === 0 && admissionRecords.length === 0) return;
+
+  const totalDue = invoices.length > 0
+    ? invoices.reduce((total, invoice) => total.plus(invoice.totalAmount), money(0))
+    : admissionRecords.reduce((total, record) => total.plus(record.amount), money(0));
+  const totalPaid = invoices.reduce(
+    (total, invoice) => total.plus(netPaid(invoice.payments)),
+    money(0),
+  );
+  const fullyPaid = totalPaid.gte(totalDue);
+  let status = student.status;
+  if (student.status === 'pending_payment' && (totalPaid.gt(0) || totalDue.lte(0))) {
+    status = 'Active';
+  } else if (student.status === 'Active' && totalDue.gt(0) && totalPaid.lte(0)) {
+    status = 'pending_payment';
+  }
+
+  await tx.student.update({
+    where: { id: studentId },
+    data: {
+      ...(status !== student.status ? { status } : {}),
+      admissionStatus: fullyPaid ? 'completed' : 'pending',
+    },
+  });
+}
+
 
 const app = express();
 
@@ -806,6 +888,7 @@ app.delete('/admin/reset-data', authMiddleware, authMiddleware, checkRole(['Admi
       await (tx as any).payment.deleteMany();
       await (tx as any).invoice.deleteMany();
       await (tx as any).studentFee.deleteMany();
+      await (tx as any).feeRecord.deleteMany();
       await (tx as any).studentFeeAssignment.deleteMany();
 
       // Student leaves
@@ -1496,18 +1579,43 @@ app.put('/students/:id', authMiddleware, checkRole(['Admin']), async (req: Reque
 app.delete('/students/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { id } = req.params;
   try {
-    await prisma.$transaction([
-      prisma.attendance.deleteMany({ where: { studentId: id } }),
-      prisma.result.deleteMany({ where: { studentId: id } }),
-      prisma.studentFee.deleteMany({ where: { studentId: id } }),
-      prisma.studentLogin.deleteMany({ where: { studentId: id } }),
-      prisma.studentFeeAssignment.deleteMany({ where: { studentId: id } }),
-      prisma.student.delete({ where: { id } }),
-    ]);
+    await prisma.$transaction(async (tx) => {
+      const lockedStudent = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Student" WHERE id = ${id} FOR UPDATE
+      `;
+      if (lockedStudent.length === 0) throw new HttpError(404, 'Student not found');
+
+      const [invoices, feeRecords, legacyFees, ledgerEntries] = await Promise.all([
+        tx.invoice.count({ where: { studentId: id } }),
+        tx.feeRecord.count({ where: { studentId: id } }),
+        tx.studentFee.count({ where: { studentId: id } }),
+        tx.ledgerEntry.count({ where: { studentId: id } }),
+      ]);
+      if (invoices + feeRecords + legacyFees + ledgerEntries > 0) {
+        throw new HttpError(
+          409,
+          'Student has financial history and cannot be permanently deleted. Deactivate the student instead.',
+        );
+      }
+
+      await tx.attendance.deleteMany({ where: { studentId: id } });
+      await tx.result.deleteMany({ where: { studentId: id } });
+      await tx.studentLogin.deleteMany({ where: { studentId: id } });
+      await tx.studentFeeAssignment.deleteMany({ where: { studentId: id } });
+      await tx.student.delete({ where: { id } });
+    });
     res.status(204).send();
   } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
     if (error.code === 'P2025') {
       return res.status(404).json({ error: 'Student not found' });
+    }
+    if (error.code === 'P2003') {
+      return res.status(409).json({
+        error: 'Student has financial history and cannot be permanently deleted. Deactivate the student instead.',
+      });
     }
     console.error('Delete student error:', error);
     res.status(500).json({ error: 'Failed to delete student', details: error.message });
@@ -7770,6 +7878,23 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
     return res.status(400).json({ error: parsed.error.flatten() });
   }
 
+  const rawIdempotencyKey = req.headers['idempotency-key'];
+  const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+  if (!idempotencyKey || idempotencyKey.length > 200) {
+    return res.status(400).json({ error: 'A valid Idempotency-Key header (1-200 characters) is required.' });
+  }
+  const requestHash = hashAdmissionRequest(parsed.data);
+  const priorRequest = await prisma.admissionRequest.findUnique({
+    where: { idempotencyKey },
+    select: { requestHash: true, studentId: true, feeRecordId: true, invoiceId: true },
+  });
+  if (priorRequest) {
+    if (priorRequest.requestHash !== requestHash) {
+      return res.status(409).json({ error: 'Idempotency-Key was already used for a different admission.' });
+    }
+    return res.json(await loadAdmissionResult(prisma, priorRequest));
+  }
+
   const { student, guardian, packageId } = parsed.data;
 
   // Get package details
@@ -7781,6 +7906,9 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
   if (!pkg) {
     console.error('Package not found:', packageId);
     return res.status(404).json({ error: 'Admission package not found', packageId });
+  }
+  if (pkg.feeItems.some((item) => item.amount.lt(0))) {
+    return res.status(400).json({ error: 'Admission package fee amounts cannot be negative.' });
   }
   const rawStudentAcademicYear = student.academicYear?.trim() || pkg.session?.trim() || '';
   const studentAcademicYear = rawStudentAcademicYear
@@ -7804,6 +7932,17 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
   // Start Transaction
   try {
     const result = await prisma.$transaction(async (tx) => {
+      const requestAlreadyCreated = await tx.admissionRequest.findUnique({
+        where: { idempotencyKey },
+        select: { requestHash: true, studentId: true, feeRecordId: true, invoiceId: true },
+      });
+      if (requestAlreadyCreated) {
+        if (requestAlreadyCreated.requestHash !== requestHash) {
+          throw new HttpError(409, 'Idempotency-Key was already used for a different admission.');
+        }
+        return loadAdmissionResult(tx, requestAlreadyCreated);
+      }
+
       // 1. Create Student
       const className = pkg.class.name;
       const resolvedSection = student.section || pkg.class.section;
@@ -8009,11 +8148,36 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
           },
         });
 
+        await tx.admissionRequest.create({
+          data: {
+            idempotencyKey,
+            requestHash,
+            studentId: newStudent.id,
+            feeRecordId: admissionFeeRecord.id,
+            invoiceId: invoice.id,
+          },
+        });
+
         return { student: newStudent, admissionFeeRecord, invoice };
     });
 
     res.json(result);
   } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    if (error?.code === 'P2002') {
+      const racedRequest = await prisma.admissionRequest.findUnique({
+        where: { idempotencyKey },
+        select: { requestHash: true, studentId: true, feeRecordId: true, invoiceId: true },
+      });
+      if (racedRequest) {
+        if (racedRequest.requestHash !== requestHash) {
+          return res.status(409).json({ error: 'Idempotency-Key was already used for a different admission.' });
+        }
+        return res.json(await loadAdmissionResult(prisma, racedRequest));
+      }
+    }
     console.error('[POST /students/admission] Error:', error);
     res.status(500).json({ 
       error: 'Failed to process admission',
@@ -8045,14 +8209,13 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
       }),
     method: z.string(),
     transactionRef: z.string().optional(),
-    receivedBy: z.string().optional(),
     date: z.string().optional(),
   });
 
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const { invoiceId, amount, method, transactionRef, receivedBy, date } = parsed.data;
+  const { invoiceId, amount, method, transactionRef, date } = parsed.data;
   // Reject an unsupported method instead of silently recording it as cash.
   const methodNormalized = normalizePaymentMethod(method);
   if (!methodNormalized) {
@@ -8068,6 +8231,10 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
     }
     paymentDate = parsedDate;
   }
+  if (paymentDate.getTime() > Date.now()) {
+    return res.status(400).json({ error: 'Payment date cannot be in the future.' });
+  }
+  const actor = (req as any).user?.email ?? (req as any).user?.name ?? (req as any).user?.id ?? null;
   const rawIdempotencyKey = req.headers['idempotency-key'];
   const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
   if (!idempotencyKey) {
@@ -8119,7 +8286,14 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
           migrationFeeRecordId: true,
           // Joined in rather than fetched separately so the ledger entry below can be
           // attributed without another round trip inside the transaction.
-          migrationFeeRecord: { select: { id: true, categoryId: true, billingPeriod: true } },
+          migrationFeeRecord: {
+            select: {
+              id: true,
+              categoryId: true,
+              billingPeriod: true,
+              category: { select: { code: true } },
+            },
+          },
         },
       });
       if (!invoice) throw new HttpError(404, 'Invoice not found');
@@ -8150,7 +8324,7 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
           amount,
           method: methodNormalized,
           transactionRef,
-          receivedBy,
+          receivedBy: actor,
           paymentNo,
           idempotencyKey: idempotencyKey || null,
           date: paymentDate,
@@ -8167,24 +8341,11 @@ await recalcInvoiceTx(tx, invoiceId);
          await refreshRecordStatus(tx, invoice.migrationFeeRecordId);
        }
 
-       // Handle student activation for admission fees
-       if (invoice.type === 'admission') {
-         const updated = await tx.invoice.findUnique({
-           where: { id: invoiceId },
-           select: { status: true },
-         });
-
-         if (updated?.status === 'paid') {
-           // Update student status and admission status
-           await tx.student.update({
-             where: { id: invoice.studentId },
-             data: {
-               status: 'Active',
-               admissionStatus: 'completed'
-             },
-           });
-         }
-       }
+       const isAdmissionCharge =
+         invoice.type === 'admission' ||
+         invoice.type === 'package_fee' ||
+         invoice.migrationFeeRecord?.category.code.toUpperCase() === 'ADMISSION';
+       if (isAdmissionCharge) await syncAdmissionPaymentState(tx, invoice.studentId);
 
 // A bridged invoice is a category fee, so tag the income row the same way the
         // admission flow does â€” otherwise category fee reports cannot attribute it.
@@ -8193,7 +8354,7 @@ await recalcInvoiceTx(tx, invoiceId);
         await tx.ledgerEntry.create({
           data: {
             type: 'income',
-            category: invoice.type === 'admission' ? 'admission_fee' : 'fee_collection',
+            category: isAdmissionCharge ? 'admission_fee' : 'fee_collection',
             amount,
             referenceInvoice: invoiceId,
             paymentId: payment.id,
@@ -8209,7 +8370,7 @@ await recalcInvoiceTx(tx, invoiceId);
         action: 'payment.create',
         entity: 'Payment',
         entityId: paymentNo ?? payment.id,
-        actor: receivedBy ?? (req as any).user?.email ?? (req as any).user?.name,
+        actor,
         reason: `Payment of ${amount.toNumber()} on invoice ${invoiceId}`,
         meta: { invoiceId, amount: amount.toNumber(), method: methodNormalized },
       });
@@ -8246,11 +8407,8 @@ await recalcInvoiceTx(tx, invoiceId);
 const MONEY_TX_OPTIONS = { timeout: 30000, maxWait: 15000 };
 const PAYMENT_TX_OPTIONS = MONEY_TX_OPTIONS;
 
-// Void / refund — payments are immutable. Reversing keeps the row and its audit
-// trail, recalculates the invoice, and reverses the linked income entry. A void
-// means "this receipt should never have existed"; a refund means the money was
-// returned to the payer after being collected. They share the money movement but
-// keep distinct statuses and reasons.
+// Void / refund — payments are immutable. Voids cancel the original income;
+// refunds preserve that historical receipt and append an expense on the refund date.
 const reversePayment = async (
   paymentId: string,
   opts: { reason: string; actor?: string; mode: 'void' | 'refund' },
@@ -8300,27 +8458,62 @@ const reversePayment = async (
       await refreshRecordStatus(tx, payment.feeRecordId);
     }
 
-    // A void cancels the original income rather than appending a second row.
-    // Appending an expense left income counted in full *and* added an equal
-    // expense, so every voided payment moved profit by twice its amount.
-    // Flagging the row keeps it for audit and nets it out of all totals, which
-    // exclude reversedAt != null.
-    const reversed = await tx.ledgerEntry.updateMany({
-      where: {
-        type: 'income',
-        paymentId: payment.id,
-        reversedAt: null,
-      },
-      data: { reversedAt },
-    });
+    const [originalIncome, invoice] = await Promise.all([
+      tx.ledgerEntry.findFirst({
+        where: { type: 'income', paymentId: payment.id },
+        select: { feeRecordId: true, feeCategoryId: true, billingPeriod: true },
+      }),
+      tx.invoice.findUnique({
+        where: { id: payment.invoiceId },
+        select: {
+          studentId: true,
+          type: true,
+          migrationFeeRecord: { select: { category: { select: { code: true } } } },
+        },
+      }),
+    ]);
 
-    if (reversed.count === 0) {
-      // No linked income row (e.g. income booked without a Payment row). Record
-      // the shortfall so the gap is visible instead of silently skewing totals.
-      console.warn(
-        `[reversePayment] payment ${payment.id} (${payment.paymentNo ?? 'no paymentNo'}) ` +
-          `${opts.mode === 'refund' ? 'refunded' : 'voided'} but no income ledger row was found to reverse`,
-      );
+    if (opts.mode === 'void') {
+      const reversed = await tx.ledgerEntry.updateMany({
+        where: { type: 'income', paymentId: payment.id, reversedAt: null },
+        data: { reversedAt },
+      });
+      if (reversed.count === 0) {
+        console.warn(
+          `[reversePayment] payment ${payment.id} (${payment.paymentNo ?? 'no paymentNo'}) ` +
+            'voided but no income ledger row was found to reverse',
+        );
+      }
+    } else {
+      if (!originalIncome) {
+        console.warn(
+          `[reversePayment] payment ${payment.id} (${payment.paymentNo ?? 'no paymentNo'}) ` +
+            'refunded but no original income ledger row was found',
+        );
+      }
+      await tx.ledgerEntry.create({
+        data: {
+          type: 'expense',
+          category: 'payment_refund',
+          amount: payment.amount,
+          referenceInvoice: payment.invoiceId,
+          paymentId: payment.id,
+          studentId: invoice?.studentId ?? null,
+          feeRecordId: originalIncome?.feeRecordId ?? payment.feeRecordId,
+          feeCategoryId: originalIncome?.feeCategoryId ?? null,
+          billingPeriod: originalIncome?.billingPeriod ?? null,
+          date: reversedAt,
+        },
+      });
+    }
+
+    if (
+      invoice &&
+      (invoice.type === 'admission' ||
+        invoice.type === 'package_fee' ||
+        invoice.migrationFeeRecord?.category.code.toUpperCase() === 'ADMISSION')
+    ) {
+      await syncAdmissionPaymentState(tx, invoice.studentId);
     }
 
     await logAudit(tx, {
@@ -8329,7 +8522,7 @@ const reversePayment = async (
       entityId: payment.paymentNo ?? payment.id,
       actor: opts.actor,
       reason: opts.reason,
-      meta: { invoiceId: payment.invoiceId, amount: payment.amount, reversal: true },
+      meta: { invoiceId: payment.invoiceId, amount: payment.amount, reversal: opts.mode },
     });
 
     return { ...updatedPayment };
@@ -8337,14 +8530,14 @@ const reversePayment = async (
 };
 
 app.post('/payments/:id/void', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
-  const schema = z.object({ reason: z.string().optional(), actor: z.string().optional() });
+  const schema = z.object({ reason: z.string().optional() });
   const parsed = schema.safeParse(req.body ?? {});
   const reason = parsed.success && parsed.data.reason ? parsed.data.reason : 'Voided';
-  const actor = parsed.success ? parsed.data.actor : undefined;
+  const actor = (req as any).user?.email ?? (req as any).user?.name ?? (req as any).user?.id;
   try {
     const result = await reversePayment(req.params.id, {
       reason,
-      actor: actor ?? (req as any).user?.email ?? (req as any).user?.name,
+      actor,
       mode: 'void',
     });
     res.json(result);
@@ -8356,14 +8549,14 @@ app.post('/payments/:id/void', authMiddleware, authMiddleware, checkRole(['Admin
 });
 
 app.post('/payments/:id/refund', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
-  const schema = z.object({ reason: z.string().optional(), actor: z.string().optional() });
+  const schema = z.object({ reason: z.string().optional() });
   const parsed = schema.safeParse(req.body ?? {});
   const reason = parsed.success && parsed.data.reason ? parsed.data.reason : 'Refund';
-  const actor = parsed.success ? parsed.data.actor : undefined;
+  const actor = (req as any).user?.email ?? (req as any).user?.name ?? (req as any).user?.id;
   try {
     const result = await reversePayment(req.params.id, {
       reason,
-      actor: actor ?? (req as any).user?.email ?? (req as any).user?.name,
+      actor,
       mode: 'refund',
     });
     res.json(result);
@@ -8422,32 +8615,83 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
 
   const { studentId, packageId } = parsed.data;
 
+  const priorInvoice = await prisma.invoice.findFirst({
+    where: { studentId, packageId, status: { not: 'voided' } },
+    include: { items: true },
+  });
+  if (priorInvoice) return res.json(priorInvoice);
+
   const pkg = await prisma.admissionPackage.findUnique({
     where: { id: packageId },
     include: { feeItems: true }
   });
 
   if (!pkg) return res.status(404).json({ error: 'Package not found' });
+  if (pkg.feeItems.some((item) => item.amount.lt(0))) {
+    return res.status(400).json({ error: 'Admission package fee amounts cannot be negative.' });
+  }
 
   const totalAmount = pkg.feeItems.reduce((sum, item) => sum.plus(item.amount), money(0));
 
-  const invoice = await prisma.invoice.create({
-    data: {
-      studentId,
-      type: 'package_fee',
-      totalAmount,
-      status: 'unpaid',
-      items: {
-        create: pkg.feeItems.map(item => ({
-          name: item.name,
-          amount: item.amount
-        }))
-      }
-    },
-    include: { items: true }
-  });
+  try {
+    const invoice = await prisma.$transaction(async (tx) => {
+      const lockedStudent = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Student" WHERE id = ${studentId} FOR UPDATE
+      `;
+      if (lockedStudent.length === 0) throw new HttpError(404, 'Student not found.');
 
-  res.json(invoice);
+      const existing = await tx.invoice.findFirst({
+        where: { studentId, packageId, status: { not: 'voided' } },
+        include: { items: true },
+      });
+      if (existing) return existing;
+
+      const student = await tx.student.findUnique({ where: { id: studentId } });
+      if (!student) throw new HttpError(404, 'Student not found.');
+      const startMonth = await getAcademicYearStartMonth(tx);
+      const academicYear =
+        normalizeAcademicYear(student.academicYear) ??
+        academicYearForDate(student.admissionDate, startMonth);
+      const admissionYear = dhakaDateParts(student.admissionDate).year;
+      const { invoiceNo } = await nextInvoiceNumber(tx, academicYear);
+
+      return tx.invoice.create({
+        data: {
+          studentId,
+          packageId,
+          type: 'package_fee',
+          totalAmount,
+          status: totalAmount.lte(0) ? 'paid' : 'unpaid',
+          academicYear,
+          billingMonth: `${admissionYear}-ADM`,
+          invoiceNo,
+          dueDate: utcMidnight(dhakaDateKey(new Date())),
+          items: {
+            create: pkg.feeItems.map((item) => ({
+              name: item.name,
+              amount: item.amount,
+            })),
+          },
+        },
+        include: { items: true },
+      });
+    }, MONEY_TX_OPTIONS);
+
+    res.json(invoice);
+  } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    if (error?.code === 'P2002') {
+      const existing = await prisma.invoice.findFirst({
+        where: { studentId, packageId, status: { not: 'voided' } },
+        include: { items: true },
+      });
+      if (existing) return res.json(existing);
+    }
+    console.error('Create invoice from package error:', error);
+    res.status(500).json({ error: 'Failed to create package invoice' });
+  }
 });
 
 // Legacy POST /invoices/simple was retired through the staged deprecation
@@ -8866,11 +9110,34 @@ app.get('/finance/expenses', authMiddleware, authMiddleware, checkRole(['Admin']
 app.get('/finance/reports/summary', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { from, to } = req.query;
   const where: any = {};
-  const dateFilter: { gte?: Date; lt?: Date } = {};
-  // Use half-open range [from, to) to exclude the day after 'to'. A one-sided
-  // filter must still narrow the result; it must never silently return all time.
-  if (from) dateFilter.gte = new Date(String(from));
-  if (to) dateFilter.lt = new Date(String(to));
+  const dateFilter: { gte?: Date; lt?: Date; lte?: Date } = {};
+  const parseDateBound = (value: unknown) => {
+    const text = String(value);
+    const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(text);
+    const date = new Date(dateOnly ? `${text}T00:00:00.000Z` : text);
+    if (Number.isNaN(date.getTime())) return null;
+    if (dateOnly && date.toISOString().slice(0, 10) !== text) return null;
+    return { date, dateOnly };
+  };
+  const fromBound = from ? parseDateBound(from) : null;
+  const toBound = to ? parseDateBound(to) : null;
+  if ((from && !fromBound) || (to && !toBound)) {
+    return res.status(400).json({ error: 'from and to must be valid dates.' });
+  }
+  const toComparison = toBound?.dateOnly
+    ? new Date(toBound.date.getTime() + 24 * 60 * 60 * 1000 - 1)
+    : toBound?.date;
+  if (fromBound && toComparison && fromBound.date > toComparison) {
+    return res.status(400).json({ error: 'from must not be after to.' });
+  }
+  if (fromBound) dateFilter.gte = fromBound.date;
+  // Date-only `to` values include the entire named day; timestamps remain
+  // inclusive through `lte`.
+  if (toBound?.dateOnly) {
+    dateFilter.lt = new Date(toBound.date.getTime() + 24 * 60 * 60 * 1000);
+  } else if (toBound) {
+    dateFilter.lte = toBound.date;
+  }
   if (Object.keys(dateFilter).length) where.date = dateFilter;
 
   const entries = await prisma.ledgerEntry.findMany({ where: { ...where, ...ACTIVE_LEDGER } });
@@ -8951,40 +9218,56 @@ app.get('/finance/fees/summary', authMiddleware, authMiddleware, checkRole(['Adm
     // Bucket collections by Dhaka calendar day/month, not the host's local time.
     // Asia/Dhaka is UTC+6 year-round, so a Dhaka month starts 6 hours before UTC midnight.
     const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
-    const todayKey = dhakaDateKey(today);
-    const { year: todayYear, month: todayMonth } = dhakaDateParts(today);
-    const monthKey = billingMonthStr(todayYear, todayMonth);
+    const { year: todayYear, month: todayMonth, day: todayDay } = dhakaDateParts(today);
     const startMonth = new Date(Date.UTC(todayYear, todayMonth - 1, 1) - DHAKA_OFFSET_MS);
     const endMonth = new Date(Date.UTC(todayYear, todayMonth, 1) - DHAKA_OFFSET_MS);
-
-    const [invoices, payments] = await Promise.all([
-      prisma.invoice.findMany({ include: { payments: true } }),
-      prisma.payment.findMany({ where: { date: { gte: startMonth, lt: endMonth } } }),
+    const startToday = new Date(Date.UTC(todayYear, todayMonth - 1, todayDay) - DHAKA_OFFSET_MS);
+    const endToday = new Date(startToday.getTime() + 24 * 60 * 60 * 1000);
+    const [balanceRows, collectionRows] = await Promise.all([
+      prisma.$queryRaw<Array<{ totalOutstanding: Prisma.Decimal; overdue: Prisma.Decimal; dueSoon: Prisma.Decimal }>>`
+        WITH invoice_balances AS (
+          SELECT
+            i.id,
+            i."dueDate",
+            GREATEST(
+              i."totalAmount" - COALESCE(SUM(
+                CASE WHEN p.status IS NULL OR p.status = 'active' THEN p.amount ELSE 0 END
+              ), 0),
+              0
+            ) AS balance
+          FROM "Invoice" i
+          LEFT JOIN "Payment" p ON p."invoiceId" = i.id
+          WHERE LOWER(COALESCE(i.status, '')) <> 'voided'
+          GROUP BY i.id, i."totalAmount", i."dueDate"
+        )
+        SELECT
+          COALESCE(SUM(balance), 0) AS "totalOutstanding",
+          COALESCE(SUM(CASE
+            WHEN balance > 0 AND "dueDate" IS NOT NULL AND "dueDate" < ${startToday}
+            THEN balance ELSE 0 END), 0) AS overdue,
+          COALESCE(SUM(CASE
+            WHEN balance > 0 AND ("dueDate" IS NULL OR "dueDate" >= ${startToday})
+            THEN balance ELSE 0 END), 0) AS "dueSoon"
+        FROM invoice_balances
+      `,
+      prisma.$queryRaw<Array<{ collectedToday: Prisma.Decimal; collectedThisMonth: Prisma.Decimal }>>`
+        SELECT
+          COALESCE(SUM(CASE
+            WHEN "date" >= ${startToday} AND "date" < ${endToday} THEN amount ELSE 0 END), 0)
+              AS "collectedToday",
+          COALESCE(SUM(amount), 0) AS "collectedThisMonth"
+        FROM "Payment"
+        WHERE (status IS NULL OR status = 'active')
+          AND "date" >= ${startMonth} AND "date" < ${endMonth}
+      `,
     ]);
-
-    let totalOutstanding = money(0);
-    let overdue = money(0);
-    let dueSoon = money(0); // balance > 0, dueDate >= today
-    let collectedToday = money(0);
-    let collectedThisMonth = money(0);
-
-    for (const inv of invoices) {
-      // Voided records/invoices stay in reports for audit but are excluded from balances.
-      if (String(inv.status ?? '').toLowerCase() === 'voided') continue;
-      const balance = invoiceBalance(inv, inv.payments);
-      if (balance.lte(0)) continue;
-      totalOutstanding = totalOutstanding.plus(balance);
-      const state = getFeeState(balance, inv.dueDate, today);
-      if (state === 'OVERDUE') overdue = overdue.plus(balance);
-      else dueSoon = dueSoon.plus(balance);
-    }
-
-    for (const p of payments) {
-      if (isVoided(p)) continue;
-      const pKey = dhakaDateKey(new Date(p.date));
-      if (pKey.slice(0, 7) === monthKey) collectedThisMonth = collectedThisMonth.plus(p.amount);
-      if (pKey === todayKey) collectedToday = collectedToday.plus(p.amount);
-    }
+    const balances = balanceRows[0];
+    const collections = collectionRows[0];
+    const totalOutstanding = money(balances?.totalOutstanding);
+    const overdue = money(balances?.overdue);
+    const dueSoon = money(balances?.dueSoon);
+    const collectedToday = money(collections?.collectedToday);
+    const collectedThisMonth = money(collections?.collectedThisMonth);
 
     res.json({
       totalOutstanding: totalOutstanding.toNumber(),

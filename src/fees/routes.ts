@@ -24,6 +24,19 @@ const billingPeriodSchema = z
     message: 'billingPeriod must be YYYY-MM (e.g. 2026-10)',
   });
 
+const nonNegativeMoney = z.union([z.string(), z.number()]).transform((value, ctx) => {
+  const amount = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isFinite(amount)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Must be a valid number.' });
+    return z.NEVER;
+  }
+  if (amount < 0) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Amount cannot be negative.' });
+    return z.NEVER;
+  }
+  return money(amount);
+});
+
 /**
  * Validation Schemas
  */
@@ -47,8 +60,13 @@ function actorFromRequest(req: Request): string | null {
 const createFeeAssignmentSchema = z.object({
   categoryId: z.string().min(1),
   classId: z.string().min(1),
-  amount: z.union([z.string(), z.number()]).transform((v) => money(v)),
+  amount: nonNegativeMoney,
   isActive: z.boolean().default(true),
+});
+
+const updateFeeAssignmentSchema = z.object({
+  amount: nonNegativeMoney.optional(),
+  isActive: z.boolean().optional(),
 });
 
 /** Optional money input (> 0). Rejects non-numeric text up front instead of 500ing. */
@@ -406,11 +424,7 @@ router.get('/assignments', authMiddleware, checkRole(['Admin']), async (req: Req
  */
 router.put('/assignments/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
-    const { amount, isActive } = req.body;
-
-    const updates: any = {};
-    if (amount !== undefined) updates.amount = money(amount);
-    if (isActive !== undefined) updates.isActive = isActive;
+    const updates = updateFeeAssignmentSchema.parse(req.body);
 
     const assignment = await prisma.feeAssignment.update({
       where: { id: req.params.id },
@@ -481,7 +495,7 @@ router.post('/generate', authMiddleware, checkRole(['Admin']), async (req: Reque
 router.post('/records', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const input = createFeeRecordSchema.parse(req.body);
-    const { record, resolution } = await createFeeRecord(prisma, {
+    const { record, resolution, invoiceId } = await createFeeRecord(prisma, {
       studentId: input.studentId,
       categoryId: input.categoryId,
       billingPeriod: input.billingPeriod,
@@ -494,7 +508,7 @@ router.post('/records', authMiddleware, checkRole(['Admin']), async (req: Reques
       actor: actorFromRequest(req),
     });
 
-    return res.status(201).json({ record, resolution });
+    return res.status(201).json({ record, resolution, invoiceId });
   } catch (error: any) {
     return sendError(res, error);
   }
@@ -523,7 +537,7 @@ router.post('/records/bulk', authMiddleware, checkRole(['Admin']), async (req: R
     for (const categoryId of input.categoryIds) {
       for (const billingPeriod of input.billingPeriods) {
         try {
-          const { record, resolution } = await createFeeRecord(prisma, {
+          const { record, resolution, invoiceId } = await createFeeRecord(prisma, {
             studentId: input.studentId,
             categoryId,
             billingPeriod,
@@ -535,7 +549,7 @@ router.post('/records/bulk', authMiddleware, checkRole(['Admin']), async (req: R
             prorate: input.prorate,
             actor: actorFromRequest(req),
           });
-          created.push({ categoryId, billingPeriod, record, resolution });
+          created.push({ categoryId, billingPeriod, invoiceId, record, resolution });
           totalAmount += Number(record.amount);
         } catch (error: any) {
           if (error instanceof FeeError && error.status === 409) {

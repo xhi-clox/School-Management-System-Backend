@@ -23,12 +23,12 @@ model User {
   updatedAt   DateTime @updatedAt
 
   // Two-factor authentication
-  twoFactorEnabled     Boolean   @default(false)
-  twoFactorSecret      String?   // TOTP base32 secret
-  twoFactorBackupCodes String?   // JSON array of backup codes
+  twoFactorEnabled     Boolean @default(false)
+  twoFactorSecret      String? // TOTP base32 secret
+  twoFactorBackupCodes String? // JSON array of backup codes
 
-  parent        Parent?
-  notifications Notification[]
+  parent              Parent?
+  notifications       Notification[]
   passwordResetTokens PasswordResetToken[]
 }
 
@@ -69,61 +69,62 @@ model Parent {
 }
 
 model Student {
-  id              String                  @id @default(cuid())
-  name            String
-  admissionNo     String                  @unique
-  class           String
-  section         String
-  roll            Int
-  gender          String
-  bloodGroup      String?
-  religion        String?
-  banglaName      String?
-  dob             DateTime?
-  guardianPhone   String?
-  guardianEmail   String?
-  fatherName      String?
-  motherName      String?
-  phone           String?
-  email           String?
-  nationality     String?
-  medicalNote     String?
-  additionalNote  String?
-  birthCertNo     String?
-  siblingsCount   Int?
-  address         String?
-  academicYear    String?
-  shift           String?
-  avatar          String?
-  status          String                  @default("pending_payment")
-  admissionDate   DateTime                @default(now())
-  createdAt       DateTime                @default(now())
-  updatedAt       DateTime                @updatedAt
-  
+  id             String    @id @default(cuid())
+  name           String
+  admissionNo    String    @unique
+  class          String
+  section        String
+  roll           Int
+  gender         String
+  bloodGroup     String?
+  religion       String?
+  banglaName     String?
+  dob            DateTime?
+  guardianPhone  String?
+  guardianEmail  String?
+  fatherName     String?
+  motherName     String?
+  phone          String?
+  email          String?
+  nationality    String?
+  medicalNote    String?
+  additionalNote String?
+  birthCertNo    String?
+  siblingsCount  Int?
+  address        String?
+  academicYear   String?
+  shift          String?
+  avatar         String?
+  status         String    @default("pending_payment")
+  admissionDate  DateTime  @default(now())
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
   // Admission tracking (New Fee System)
-  admissionStatus       String              @default("pending") // "pending" | "completed" | "exempted"
-  admissionFeeRecordId  String?             // Link to admission FeeRecord once created
+  admissionStatus        String  @default("pending") // "pending" | "completed" | "exempted"
+  admissionFeeRecordId   String? // Link to admission FeeRecord once created
   // Admission-month handling for monthly recurring fees:
   // "prorate" (days remaining, default) | "full" (charge the full month) | "next_month" (start billing next month)
-  admissionProrationMode String             @default("prorate")
-  
-  fees            StudentFee[]
-  attendance      Attendance[]
-  results         Result[]
-  examAttendances ExamAttendance[]
-  invoices        Invoice[]
-  assignments     StudentFeeAssignment[]
-  sales           Sale[]
-  guardian        Guardian?
-  login           StudentLogin?
-  parentId        String?
-  parent          Parent?                 @relation(fields: [parentId], references: [id])
-  academicHistory StudentAcademicRecord[]
-  leaves          Leave[]
-  
+  admissionProrationMode String  @default("prorate")
+
+  fees             StudentFee[]
+  attendance       Attendance[]
+  results          Result[]
+  examAttendances  ExamAttendance[]
+  invoices         Invoice[]
+  assignments      StudentFeeAssignment[]
+  sales            Sale[]
+  guardian         Guardian?
+  login            StudentLogin?
+  parentId         String?
+  parent           Parent?                 @relation(fields: [parentId], references: [id])
+  academicHistory  StudentAcademicRecord[]
+  leaves           Leave[]
+  admissionRequest AdmissionRequest?
+
   // New Fee System Relations
-  feeRecords      FeeRecord[]
-  feeOverrides    StudentFeeOverride[]
+  feeRecords   FeeRecord[]
+  feeOverrides StudentFeeOverride[]
 }
 
 model Guardian {
@@ -157,9 +158,9 @@ model StudentLogin {
   updatedAt DateTime  @updatedAt
 
   // Two-factor authentication
-  twoFactorEnabled     Boolean   @default(false)
-  twoFactorSecret      String?   // TOTP base32 secret
-  twoFactorBackupCodes String?   // JSON array of backup codes
+  twoFactorEnabled     Boolean @default(false)
+  twoFactorSecret      String? // TOTP base32 secret
+  twoFactorBackupCodes String? // JSON array of backup codes
 
   student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 }
@@ -176,9 +177,9 @@ model TeacherLogin {
   updatedAt DateTime  @updatedAt
 
   // Two-factor authentication
-  twoFactorEnabled     Boolean   @default(false)
-  twoFactorSecret      String?   // TOTP base32 secret
-  twoFactorBackupCodes String?   // JSON array of backup codes
+  twoFactorEnabled     Boolean @default(false)
+  twoFactorSecret      String? // TOTP base32 secret
+  twoFactorBackupCodes String? // JSON array of backup codes
 
   teacher Teacher @relation(fields: [teacherId], references: [id], onDelete: Cascade)
 }
@@ -220,21 +221,34 @@ model Invoice {
   billingMonth String? // 'YYYY-MM', or 'YYYY-ADM' for an admission fee
   academicYear String? // '2026'
   invoiceNo    String?   @unique
+  packageId    String?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
-  
+
   // Category fee system bridge. Exactly one Invoice per FeeRecord, which is what
   // makes a generated/added FeeRecord collectable through the normal payment flow
   // (Payment.invoiceId is required, so an Invoice has to exist to take money).
-  migrationFeeRecordId String?     @unique
-  migrationFeeRecord   FeeRecord?  @relation(fields: [migrationFeeRecordId], references: [id], onDelete: Cascade)
+  migrationFeeRecordId String?    @unique
+  migrationFeeRecord   FeeRecord? @relation(fields: [migrationFeeRecordId], references: [id], onDelete: Cascade)
 
-  student  Student       @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  student  Student       @relation(fields: [studentId], references: [id], onDelete: Restrict)
   items    InvoiceItem[]
   payments Payment[]
 
   @@index([type, billingMonth])
   @@index([studentId, billingMonth])
+}
+
+model AdmissionRequest {
+  id             String   @id @default(cuid())
+  idempotencyKey String   @unique
+  requestHash    String
+  studentId      String   @unique
+  feeRecordId    String
+  invoiceId      String
+  createdAt      DateTime @default(now())
+
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 }
 
 model InvoiceItem {
@@ -267,10 +281,10 @@ model Payment {
   date           DateTime  @default(now())
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
-  
+
   // New Fee System linkage (FeeRecord is the owning side of this one-to-many)
-  feeRecordId    String?
-  feeRecord      FeeRecord? @relation("FeeRecordPayments", fields: [feeRecordId], references: [id], onDelete: SetNull)
+  feeRecordId String?
+  feeRecord   FeeRecord? @relation("FeeRecordPayments", fields: [feeRecordId], references: [id], onDelete: SetNull)
 
   invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
 
@@ -279,7 +293,7 @@ model Payment {
 }
 
 model LedgerEntry {
-  id               String   @id @default(cuid())
+  id               String  @id @default(cuid())
   type             String // 'income', 'expense'
   category         String
   amount           Decimal
@@ -290,22 +304,22 @@ model LedgerEntry {
   referenceInvoice String?
   paymentId        String?
   studentId        String?
-  
+
   // New Fee System linkage
-  feeRecordId      String?  // Link to FeeRecord
-  feeCategoryId    String?  // Store fee category id for reporting
-  billingPeriod    String?  // Store billing period for reporting
-  
-  date             DateTime @default(now())
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  feeRecordId   String? // Link to FeeRecord
+  feeCategoryId String? // Store fee category id for reporting
+  billingPeriod String? // Store billing period for reporting
+
+  date      DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   // Set when a void/refund cancels this row out. A reversed row is retained for
   // audit but must be excluded from every income/expense/profit total, otherwise
   // voiding a payment would leave the original income counted in full.
-  reversedAt       DateTime?
+  reversedAt DateTime?
 
-  feeRecord        FeeRecord? @relation(fields: [feeRecordId], references: [id], onDelete: SetNull)
+  feeRecord        FeeRecord?   @relation(fields: [feeRecordId], references: [id], onDelete: SetNull)
   feeCategoryModel FeeCategory? @relation(fields: [feeCategoryId], references: [id], onDelete: SetNull)
 
   @@index([date])
@@ -489,7 +503,7 @@ model StudentFee {
   status    String   @default("Due")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
-  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  student   Student  @relation(fields: [studentId], references: [id], onDelete: Restrict)
 }
 
 model TeacherSalary {
@@ -580,13 +594,13 @@ model SchoolClass {
   session   String?
   capacity  Int?
 
-  packages         AdmissionPackage[]
-  feeStructures    FeeStructure[]
-  examSchedules    ExamSchedule[]
-  classSubjects    ClassSubjectTeacher[]
+  packages      AdmissionPackage[]
+  feeStructures FeeStructure[]
+  examSchedules ExamSchedule[]
+  classSubjects ClassSubjectTeacher[]
 
   // New Fee System
-  feeAssignments   FeeAssignment[]
+  feeAssignments FeeAssignment[]
 }
 
 model FeeStructure {
@@ -801,19 +815,19 @@ model ExamSchedule {
   mcqPassMarks       Int? @default(0)
   practicalPassMarks Int? @default(0)
 
-  gradingTypeId String? // per-subject grading override (null = use Exam.typeId)
+  gradingTypeId   String? // per-subject grading override (null = use Exam.typeId)
   // Frozen grading configuration snapshot at scheduling time (never changes after).
   // Contains the grading bands + template reference used for THIS schedule. Editing
   // the template later does NOT affect schedules that already have a snapshot.
   gradingSnapshot Json?
-  roomNo         String?
-  sortOrder      Int? // ordinal within a class/day for drag-rearrange
-  createdAt     DateTime     @default(now())
-  updatedAt     DateTime     @updatedAt
-  exam          Exam         @relation(fields: [examId], references: [id])
-  subject       Subject      @relation(fields: [subjectId], references: [id])
-  class         SchoolClass? @relation(fields: [classId], references: [id])
-  gradingType   ExamType?    @relation(fields: [gradingTypeId], references: [id])
+  roomNo          String?
+  sortOrder       Int? // ordinal within a class/day for drag-rearrange
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  exam            Exam         @relation(fields: [examId], references: [id])
+  subject         Subject      @relation(fields: [subjectId], references: [id])
+  class           SchoolClass? @relation(fields: [classId], references: [id])
+  gradingType     ExamType?    @relation(fields: [gradingTypeId], references: [id])
 
   @@unique([examId, subjectId, classId])
 }
@@ -905,40 +919,40 @@ model GradingSystem {
 }
 
 model Leave {
-  id            String   @id @default(cuid())
-  studentId     String
+  id                 String    @id @default(cuid())
+  studentId          String
   // Who submitted: Student (own), Parent User (linked child), Admin/Teacher (on behalf).
-  applicantId   String
-  applicantName String?
-  applicantRole String   @default("Admin") // Student | Parent | Admin | Teacher
-  leaveType     String   @default("FULL_DAY") // FULL_DAY | HALF_DAY
-  halfDaySession String? // FIRST | SECOND (half-day only)
-  startDate     DateTime
-  endDate       DateTime
-  category      String   @default("Other") // Illness | Medical appointment | Family emergency | Personal reasons | Travel | Other
-  reason        String
-  contactInfo   String? // parent/guardian contact for this application
-  remarks       String? // applicant's extra remarks
-  attachments   String[] @default([]) // Cloudinary URLs
-  status        String   @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
-  calendarDays  Int      @default(0) // inclusive requested calendar days
-  workingDays   Int      @default(0) // school working days affected (holidays/weekly offs excluded)
-  approvedById    String?
-  approvedByName  String?
-  approvedAt      DateTime?
-  reviewRemarks   String? // approval remarks
-  rejectedById    String?
-  rejectedByName  String?
-  rejectedAt      DateTime?
-  rejectionReason String?
-  cancelledAt       DateTime?
-  cancelledByName   String?
-  cancelRequested   Boolean @default(false) // applicant asked to cancel an APPROVED leave
-  cancelRequestNote String?
+  applicantId        String
+  applicantName      String?
+  applicantRole      String    @default("Admin") // Student | Parent | Admin | Teacher
+  leaveType          String    @default("FULL_DAY") // FULL_DAY | HALF_DAY
+  halfDaySession     String? // FIRST | SECOND (half-day only)
+  startDate          DateTime
+  endDate            DateTime
+  category           String    @default("Other") // Illness | Medical appointment | Family emergency | Personal reasons | Travel | Other
+  reason             String
+  contactInfo        String? // parent/guardian contact for this application
+  remarks            String? // applicant's extra remarks
+  attachments        String[]  @default([]) // Cloudinary URLs
+  status             String    @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
+  calendarDays       Int       @default(0) // inclusive requested calendar days
+  workingDays        Int       @default(0) // school working days affected (holidays/weekly offs excluded)
+  approvedById       String?
+  approvedByName     String?
+  approvedAt         DateTime?
+  reviewRemarks      String? // approval remarks
+  rejectedById       String?
+  rejectedByName     String?
+  rejectedAt         DateTime?
+  rejectionReason    String?
+  cancelledAt        DateTime?
+  cancelledByName    String?
+  cancelRequested    Boolean   @default(false) // applicant asked to cancel an APPROVED leave
+  cancelRequestNote  String?
   attendanceSyncedAt DateTime? // set once sync first succeeds
   syncSummary        Json? // last sync result { created, overridden, skippedPresent, halfDaySkipped, dates }
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
   student    Student         @relation(fields: [studentId], references: [id], onDelete: Cascade)
   activities LeaveActivity[]
@@ -980,27 +994,27 @@ model Holiday {
 }
 
 model Institute {
-  id         String   @id @default(cuid())
-  name       String   @default("NexGrad Institute")
-  logo       String?
-  headmasterSignature String?
-  targetLine String?  @default("ESTD: 2012")
-  schoolCode String?
-  emisCode   String?
-  phone      String?
-  website    String?
-  address    String?
-  country    String?
-  email      String   @unique
-  currency   String   @default("USD")
+  id                     String   @id @default(cuid())
+  name                   String   @default("NexGrad Institute")
+  logo                   String?
+  headmasterSignature    String?
+  targetLine             String?  @default("ESTD: 2012")
+  schoolCode             String?
+  emisCode               String?
+  phone                  String?
+  website                String?
+  address                String?
+  country                String?
+  email                  String   @unique
+  currency               String   @default("USD")
   // Day of the month monthly invoices fall due (clamped to the month's last day).
-  dueDay     Int      @default(10)
-  academicYearStartMonth Int @default(7)
+  dueDay                 Int      @default(10)
+  academicYearStartMonth Int      @default(7)
   // Weekly closure days used when computing school working days (leave system).
   // Configurable from Settings; empty array means every day is a working day.
-  weeklyOffDays String[] @default(["Friday", "Saturday"])
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  weeklyOffDays          String[] @default(["Friday", "Saturday"])
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
 }
 
 model FeeParticular {
@@ -1014,18 +1028,18 @@ model FeeParticular {
 }
 
 model StudentAcademicRecord {
-  id           String    @id @default(cuid())
-  studentId    String
-  academicYear String
-  class        String
-  section      String?
-  roll         Int?
-  status       String // 'Promoted' | 'Graduated' | 'Retained'
-  closedFeeOverrideIds String[] @default([])
+  id                      String    @id @default(cuid())
+  studentId               String
+  academicYear            String
+  class                   String
+  section                 String?
+  roll                    Int?
+  status                  String // 'Promoted' | 'Graduated' | 'Retained'
+  closedFeeOverrideIds    String[]  @default([])
   feeOverridesClosedUntil DateTime?
-  startDate    DateTime?
-  endDate      DateTime?
-  createdAt    DateTime  @default(now())
+  startDate               DateTime?
+  endDate                 DateTime?
+  createdAt               DateTime  @default(now())
 
   student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
@@ -1065,47 +1079,47 @@ model RoutinePeriod {
 // ============================================================================
 
 model FeeCategory {
-  id              String   @id @default(cuid())
-  name            String   // "Monthly Tuition", "Transport", "Admission", etc.
-  code            String   @unique // "TUITION", "TRANSPORT", "ADMISSION" (for deduplication)
-  description     String?
-  
+  id          String  @id @default(cuid())
+  name        String // "Monthly Tuition", "Transport", "Admission", etc.
+  code        String  @unique // "TUITION", "TRANSPORT", "ADMISSION" (for deduplication)
+  description String?
+
   // Billing Configuration
-  isRecurring     Boolean  @default(true) // Recurring (monthly, annual) vs. One-time
-  frequency       String   @default("monthly") // "monthly", "annual", "term", "once"
-  isGeneratable   Boolean  @default(true) // Can be bulk-generated via /fees/generate
+  isRecurring        Boolean @default(true) // Recurring (monthly, annual) vs. One-time
+  frequency          String  @default("monthly") // "monthly", "annual", "term", "once"
+  isGeneratable      Boolean @default(true) // Can be bulk-generated via /fees/generate
   // Prorate the admission month for monthly fees (default on for monthly, off for one-time/annual/term)
   prorateOnAdmission Boolean @default(false)
-  
+
   // Status
-  isActive        Boolean  @default(true)
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   // Relations
-  assignments     FeeAssignment[]
-  records         FeeRecord[]
-  overrides       StudentFeeOverride[]
-  ledgerEntries   LedgerEntry[]
-  
+  assignments   FeeAssignment[]
+  records       FeeRecord[]
+  overrides     StudentFeeOverride[]
+  ledgerEntries LedgerEntry[]
+
   @@index([code])
   @@index([isActive, isGeneratable])
 }
 
 model FeeAssignment {
-  id              String   @id @default(cuid())
-  categoryId      String
-  classId         String
-  amount          Decimal  // Default amount for this category in this class
-  isActive        Boolean  @default(true)
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  
+  id         String   @id @default(cuid())
+  categoryId String
+  classId    String
+  amount     Decimal // Default amount for this category in this class
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
   // Relations
-  category        FeeCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
-  class           SchoolClass @relation(fields: [classId], references: [id], onDelete: Cascade)
-  records         FeeRecord[] // Fee records that used this assignment
-  
+  category FeeCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  class    SchoolClass @relation(fields: [classId], references: [id], onDelete: Cascade)
+  records  FeeRecord[] // Fee records that used this assignment
+
   @@unique([categoryId, classId]) // One assignment per category per class
   @@index([categoryId])
   @@index([classId])
@@ -1113,55 +1127,55 @@ model FeeAssignment {
 }
 
 model FeeRecord {
-  id              String   @id @default(cuid())
-  studentId       String
-  categoryId      String
-  billingPeriod   String   // "2026-10" (YYYY-MM) or "2026-ADM" for admission
-  
+  id            String @id @default(cuid())
+  studentId     String
+  categoryId    String
+  billingPeriod String // "2026-10" (YYYY-MM) or "2026-ADM" for admission
+
   // Amount Calculation
   assignmentAmount Decimal? // Original assigned amount (for audit)
-  amount          Decimal   // Final charge (after discounts/overrides)
-  
+  amount           Decimal // Final charge (after discounts/overrides)
+
   // Discount Structure
-  discountType    String?   // "percentage" | "fixed" | null
-  discountValue   Decimal?  // 10 (for 10%) or 300 (for ৳300)
-  discountAmount  Decimal   @default(0) // Calculated: finalAmount = amount - discount
-  
+  discountType   String? // "percentage" | "fixed" | null
+  discountValue  Decimal? // 10 (for 10%) or 300 (for ৳300)
+  discountAmount Decimal  @default(0) // Calculated: finalAmount = amount - discount
+
   // Proration & Overrides
-  prorationType   String?   // "admission_day" | "mid_semester" | null
-  proratedDays    Int?      // Days charged for
-  totalDays       Int?      // Days in period (for calculation)
-  
+  prorationType String? // "admission_day" | "mid_semester" | null
+  proratedDays  Int? // Days charged for
+  totalDays     Int? // Days in period (for calculation)
+
   // Metadata
-  notes           String?
-  source          String    @default("manual") // "manual" | "bulk_generation" | "package"
+  notes        String?
+  source       String  @default("manual") // "manual" | "bulk_generation" | "package"
   /** How the amount was chosen: "manual" (ad-hoc entry) | "override" (standing/period override) | "default" (class assignment + policy) */
-  amountSource    String    @default("manual")
+  amountSource String  @default("manual")
   /** Set to "<studentId>:<categoryId>" for one-time categories; a partial unique index enforces one charge per student/category. */
-  oneTimeKey      String?
-  status          String    @default("due") // "due" | "partial" | "paid" | "waived" | "cancelled" | "voided"
-  
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  oneTimeKey   String?
+  status       String  @default("due") // "due" | "partial" | "paid" | "waived" | "cancelled" | "voided"
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   // Void/archive metadata (Phase 6). Financial records are never hard-deleted;
   // voiding keeps the row, its invoice and payment history for audits.
-  voidedAt        DateTime?
-  voidedBy        String?
-  voidReason      String?
+  voidedAt   DateTime?
+  voidedBy   String?
+  voidReason String?
 
   // Relations
-  student         Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  category        FeeCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
-  assignment      FeeAssignment? @relation(fields: [assignmentId], references: [id], onDelete: SetNull)
-  assignmentId    String?
-  payments        Payment[] @relation("FeeRecordPayments")
-  ledgerEntries   LedgerEntry[]
-  invoice         Invoice?
-  override        StudentFeeOverride? @relation("FeeRecordOverride", fields: [overrideId], references: [id], onDelete: SetNull)
-  overrideId      String?
+  student         Student @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  category       FeeCategory         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  assignment     FeeAssignment?      @relation(fields: [assignmentId], references: [id], onDelete: SetNull)
+  assignmentId   String?
+  payments       Payment[]           @relation("FeeRecordPayments")
+  ledgerEntries  LedgerEntry[]
+  invoice        Invoice?
+  override       StudentFeeOverride? @relation("FeeRecordOverride", fields: [overrideId], references: [id], onDelete: SetNull)
+  overrideId     String?
   // Immutable snapshot of why this record's amount differs from the assignment.
-  overrideReason  String?
+  overrideReason String?
 
   // Uniqueness is enforced by partial unique indexes in the database so voided
   // records do not block re-billing:
@@ -1177,30 +1191,30 @@ model FeeRecord {
 }
 
 model StudentFeeOverride {
-  id              String   @id @default(cuid())
-  studentId       String
-  categoryId      String
-  billingPeriod   String?  // "2026-10" or null = "applies to all periods for this category"
-  
+  id            String  @id @default(cuid())
+  studentId     String
+  categoryId    String
+  billingPeriod String? // "2026-10" or null = "applies to all periods for this category"
+
   // Override Values
-  overrideAmount  Decimal? // Override the assignment amount; null = no amount override
+  overrideAmount   Decimal? // Override the assignment amount; null = no amount override
   overrideDiscount Decimal? // Override the discount
-  discountType    String?   // "percentage" | "fixed"
-  isWaiver        Boolean  @default(false) // Explicit waiver; null amount alone no longer waives
-  overrideReason  String   // "Scholarship", "Hardship", "Sibling discount", etc.
-  
+  discountType     String? // "percentage" | "fixed"
+  isWaiver         Boolean  @default(false) // Explicit waiver; null amount alone no longer waives
+  overrideReason   String // "Scholarship", "Hardship", "Sibling discount", etc.
+
   // Audit
-  approvedBy      String?  // Admin user ID who created override
-  validFrom       DateTime @default(now())
-  validTo         DateTime? // null = no end date
-  
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  
+  approvedBy String? // Admin user ID who created override
+  validFrom  DateTime  @default(now())
+  validTo    DateTime? // null = no end date
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
   // Relations
-  student         Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  category        FeeCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
-  records         FeeRecord[] @relation("FeeRecordOverride")
+  student  Student     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  category FeeCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  records  FeeRecord[] @relation("FeeRecordOverride")
 
   @@index([studentId])
   @@index([categoryId])

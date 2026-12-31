@@ -49,6 +49,19 @@ export function assertBillingPeriod(period: string): string {
   return period;
 }
 
+export function isBillingPeriodBeforeAdmission(admissionDate: Date | string, billingPeriod: string): boolean {
+  const period = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(billingPeriod);
+  if (!period) return false;
+  const admission = new Date(admissionDate);
+  if (Number.isNaN(admission.getTime())) {
+    throw new FeeError(400, 'Student admission date is invalid; billing cannot be calculated safely.');
+  }
+  const admitted = dhakaDateParts(admission);
+  const billingYear = Number(period[1]);
+  const billingMonth = Number(period[2]);
+  return billingYear < admitted.year || (billingYear === admitted.year && billingMonth < admitted.month);
+}
+
 export type DiscountType = 'percentage' | 'fixed' | null;
 
 /** How a FeeRecord's amount was chosen. Stored on the record for reporting/audit. */
@@ -235,6 +248,15 @@ function computeDiscount(
  */
 export function resolveFeeAmount(input: AmountInput): AmountResolution {
   const assignmentAmount = roundMoney(input.assignmentAmount);
+  if (assignmentAmount.lt(0)) {
+    throw new FeeError(400, 'Fee assignment amounts cannot be negative. Correct the assignment before billing.');
+  }
+  if (input.manualOverride != null && money(input.manualOverride).lt(0)) {
+    throw new FeeError(400, 'Fee amounts cannot be negative.');
+  }
+  if (input.override?.overrideAmount != null && money(input.override.overrideAmount).lt(0)) {
+    throw new FeeError(400, 'Student fee overrides cannot contain a negative amount.');
+  }
   const hasManualAmount = input.manualOverride != null;
   const hasManualDiscount = input.manualDiscountType != null && input.manualDiscountValue != null;
   const hasManualAdjustment = hasManualAmount || hasManualDiscount;
@@ -309,6 +331,9 @@ export function resolveFeeAmount(input: AmountInput): AmountResolution {
   if (!overrideDiscountActive && hasManualDiscount) manualApplied = true;
   const discountAmount = computeDiscount(subtotal, discountType, discountValue);
   const finalAmount = roundMoney(subtotal.minus(discountAmount));
+  if (finalAmount.lt(0)) {
+    throw new FeeError(400, 'The resolved fee amount cannot be negative.');
+  }
 
   // A discount-only override still changed the charge, so it must be traceable
   // on the record (not only on the mutable override row).
@@ -336,7 +361,7 @@ export function resolveFeeAmount(input: AmountInput): AmountResolution {
     discountType,
     discountValue,
     discountAmount,
-    finalAmount: finalAmount.lt(0) ? money(0) : finalAmount,
+    finalAmount,
     wasOverridden: overrideApplied || manualApplied,
     overrideReason,
     amountSource,
@@ -669,6 +694,7 @@ export interface CreateFeeRecordResult {
     source: string;
     amountSource: string;
   };
+  invoiceId: string | null;
   resolution: AmountResolution;
   duplicate: DuplicateCheck;
 }
@@ -737,6 +763,9 @@ async function createFeeRecordCore(db: Db, input: CreateFeeRecordInput): Promise
   if (!category) throw new FeeError(404, 'Fee category not found.');
   if (!student) throw new FeeError(404, 'Student not found.');
   if (!category.isActive) throw new FeeError(400, `Fee category "${category.name}" is inactive.`);
+  if (isBillingPeriodBeforeAdmission(student.admissionDate, billingPeriod)) {
+    throw new FeeError(400, `Cannot bill ${billingPeriod}: the student was admitted after that billing month.`);
+  }
 
   if (category.code.toUpperCase() === 'TUITION' && BILLING_PERIOD_RE.test(billingPeriod)) {
     const legacyInvoice = await db.invoice.findFirst({
@@ -867,6 +896,13 @@ async function createFeeRecordCore(db: Db, input: CreateFeeRecordInput): Promise
     throw error;
   }
 
+  if (category.code.toUpperCase() === 'ADMISSION') {
+    await db.student.update({
+      where: { id: input.studentId },
+      data: { admissionFeeRecordId: record.id },
+    });
+  }
+
   const invoice = await ensureInvoiceForRecord(db, {
     feeRecordId: record.id,
     studentId: record.studentId,
@@ -945,6 +981,7 @@ async function createFeeRecordCore(db: Db, input: CreateFeeRecordInput): Promise
       source: record.source,
       amountSource: record.amountSource,
     },
+    invoiceId: invoice?.id ?? null,
     resolution,
     duplicate,
   };
@@ -1218,6 +1255,15 @@ export async function previewBulkFeeRecords(
         });
         continue;
       }
+      if (isBillingPeriodBeforeAdmission(student.admissionDate, billingPeriod)) {
+        errors += 1;
+        pushRow({
+          ...base,
+          outcome: 'error',
+          reason: `Cannot bill ${billingPeriod}: the student was admitted after that billing month.`,
+        });
+        continue;
+      }
       const assignment = classRow
         ? assignmentByClassCategory.get(`${classRow.id}::${categoryId}`) ?? null
         : null;
@@ -1390,10 +1436,18 @@ export async function ensureInvoiceForRecord(
 }
 
 async function resolveStudentClass(db: Db, student: { id: string; class: string; section: string }) {
-  // SchoolClass is keyed by (name, section); students store both as strings.
-  return db.schoolClass.findFirst({
+  const exact = await db.schoolClass.findFirst({
     where: { name: student.class, section: student.section },
   });
+  if (exact) return exact;
+
+  // Match generation preview's fallback only when this class has one section;
+  // never guess between multiple sections.
+  const classRows = await db.schoolClass.findMany({
+    where: { name: student.class },
+    orderBy: { id: 'asc' },
+  });
+  return classRows.length === 1 ? classRows[0] : null;
 }
 
 /** Payments are money that has already been received, so the record status is derived from them. */
@@ -1513,6 +1567,13 @@ export async function voidFeeRecord(db: Db, id: string, input: VoidFeeRecordInpu
         voidReason: reason,
       },
     });
+
+    if (record.category?.code.toUpperCase() === 'ADMISSION') {
+      await tx.student.updateMany({
+        where: { id: record.studentId, admissionFeeRecordId: id },
+        data: { admissionFeeRecordId: null },
+      });
+    }
 
     // Keep the bridged invoice for audit history, but mark it voided so it leaves
     // balances/due totals and can never accept another payment.
