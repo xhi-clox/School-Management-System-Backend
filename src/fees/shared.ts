@@ -79,11 +79,11 @@ export const getFeeState = (
   return dhakaDateKey(due) < dhakaDateKey(today) ? 'OVERDUE' : 'DUE';
 };
 
-/** Academic year label based on the configured first month (July by default). */
+/** Single-year session label based on the configured first month (July by default). */
 export const academicYearForMonth = (year: number, month: number, startMonth = 7): string => {
   const firstMonth = Number.isInteger(startMonth) && startMonth >= 1 && startMonth <= 12 ? startMonth : 7;
   const start = month >= firstMonth ? year : year - 1;
-  return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
+  return String(start);
 };
 
 export const academicYearForDate = (d: Date, startMonth = 7): string => {
@@ -110,25 +110,25 @@ export const getAcademicYearStartMonth = async (db: PrismaClient | Tx): Promise<
 };
 
 /**
- * Canonicalise any accepted academic-year label to the stored 'YYYY-YY' form.
- * Accepts '2026-2027', '2026-27' and '2026'; rejects inconsistent ranges.
+ * Canonicalise accepted academic-year labels to the stored 'YYYY' form.
+ * Legacy consecutive ranges such as '2026-27' map to their starting year.
  */
 export const normalizeAcademicYear = (label?: string | null): string | null => {
   if (!label) return null;
-  const s = String(label).trim();
+  const s = String(label).trim().replace(/[০-৯]/g, (digit) => String('০১২৩৪৫৬৭৮৯'.indexOf(digit)));
   const m = s.match(/^(\d{4})\s*[-/–]\s*(\d{2,4})$/);
   if (m) {
     const start = Number(m[1]);
     let end = Number(m[2]);
-    if (String(m[2]).length === 2) end = Math.floor(start / 100) * 100 + end;
-    if (end === start + 1) return `${start}-${String(end % 100).padStart(2, '0')}`;
+    if (String(m[2]).length === 2) {
+      end += Math.floor(start / 100) * 100;
+      if (end <= start) end += 100;
+    }
+    if (end === start + 1) return String(start);
     return null;
   }
   const just = s.match(/^(\d{4})$/);
-  if (just) {
-    const start = Number(just[1]);
-    return `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
-  }
+  if (just) return just[1];
   return null;
 };
 

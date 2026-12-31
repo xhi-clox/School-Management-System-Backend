@@ -2364,7 +2364,7 @@ app.post('/exams', authMiddleware, checkRole(['Admin']), async (req: Request, re
     // don't break on typos. (#18)
     const canonicalYear = normalizeAcademicYear(academicYear);
     if (!canonicalYear) {
-      return res.status(400).json({ error: `Invalid academicYear "${academicYear}". Use format like "2026-27" or "2026".` });
+      return res.status(400).json({ error: `Invalid academicYear "${academicYear}". Use a four-digit year like "2026".` });
     }
     const start = new Date(startDate);
     const end = new Date(endDate);
@@ -2409,7 +2409,7 @@ app.put('/exams/:id', authMiddleware, checkRole(['Admin']), async (req: Request,
     if (academicYear) {
       const normalized = normalizeAcademicYear(academicYear);
       if (!normalized) {
-        return res.status(400).json({ error: `Invalid academicYear "${academicYear}". Use format like "2026-27" or "2026".` });
+        return res.status(400).json({ error: `Invalid academicYear "${academicYear}". Use a four-digit year like "2026".` });
       }
       canonicalYear = normalized;
     }
