@@ -16,6 +16,7 @@ import speakeasy from 'speakeasy';
 import QRCode from 'qrcode';
 import { authMiddleware } from './auth';
 import { checkRole } from './checkRole';
+import { isBackwardPromotion } from './class-progression';
 import errorHandler from './middleware/errorHandler';
 import isMissingColumn from './missing-column';
 import { validateGradingBands, defaultComponentConfig } from './grading-validation';
@@ -1531,13 +1532,6 @@ function academicYearAliases(label?: string | null): string[] {
   return [...new Set([canonical, `${start}-${start + 1}`, String(start)])];
 }
 
-const promotionClassOrder = [
-  'Nursery', 'KG', 'Pre-Primary',
-  'Class 1', 'Class 2', 'Class 3', 'Class 4', 'Class 5',
-  'Class 6', 'Class 7', 'Class 8', 'Class 9', 'Class 10',
-  'Class 11', 'Class 12',
-];
-
 app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
     const schema = z.object({
@@ -1598,9 +1592,7 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
         return res.status(400).json({ error: `Retain action must keep ${student.name} in the same class and section.` });
       }
       if (p.action === 'promote' && student.class !== p.newClass) {
-        const sourceIndex = promotionClassOrder.indexOf(student.class);
-        const destinationIndex = promotionClassOrder.indexOf(p.newClass!);
-        if (sourceIndex >= 0 && destinationIndex >= 0 && destinationIndex < sourceIndex) {
+        if (isBackwardPromotion(student.class, p.newClass!)) {
           return res.status(400).json({ error: `Promotion cannot move ${student.name} backward from ${student.class} to ${p.newClass}.` });
         }
       }
@@ -4022,7 +4014,15 @@ app.get('/results/student', authMiddleware, checkRole(['Admin']), async (req: Re
     const position = clsRanked.find((s) => s.studentId === studentId)?.rank ?? 0;
 
     res.json({
-      student: { id: student?.id, name: student?.name, admissionNo: student?.admissionNo, avatar: student?.avatar, class: student?.class, section: student?.section, roll: student?.roll },
+      student: {
+        id: student?.id,
+        name: student?.name,
+        admissionNo: student?.admissionNo,
+        avatar: student?.avatar,
+        class: agg.class,
+        section: agg.section,
+        roll: agg.roll,
+      },
       exam: { id: report.exam.id, name: report.exam.name },
       rows,
       totals: {
