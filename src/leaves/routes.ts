@@ -512,7 +512,7 @@ router.get('/analytics', auth, checkRole(['Admin', 'Teacher']), async (req: Requ
       where: scoped.scope.kind === 'classIds'
         ? { id: { in: (scoped.scope as any).classIds } }
         : undefined,
-      orderBy: [{ name: 'asc' }, { section: 'asc' }],
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
     });
 
     const studentWhere = {

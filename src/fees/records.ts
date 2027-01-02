@@ -9,9 +9,12 @@ import {
   DEFAULT_FEE_DUE_DAY,
   enrollmentForBillingPeriod,
   getAcademicYearStartMonth,
+  invoiceBalance,
   logAudit,
   money,
+  netPaid,
   nextInvoiceNumber,
+  recalcInvoiceTx,
   roundMoney,
   type EnrollmentContext,
 } from './shared';
@@ -680,6 +683,14 @@ export interface CreateFeeRecordInput {
   allowMissingAssignment?: boolean;
   /** Email/id of the user creating the record; written to the audit log. */
   actor?: string | null;
+  /** Shared id for bills created together by a create-and-collect request. */
+  batchId?: string | null;
+  /**
+   * Default true preserves existing behaviour (advance credit auto-applies to a
+   * new invoice). Create-and-collect passes false so new bills stay due unless
+   * the collection request explicitly pays them.
+   */
+  applyCredit?: boolean;
 }
 
 export interface CreateFeeRecordResult {
@@ -693,6 +704,7 @@ export interface CreateFeeRecordResult {
     status: string;
     source: string;
     amountSource: string;
+    batchId: string | null;
   };
   invoiceId: string | null;
   resolution: AmountResolution;
@@ -880,6 +892,7 @@ async function createFeeRecordCore(db: Db, input: CreateFeeRecordInput): Promise
         totalDays: resolution.totalDays,
         notes: trimmedNotes || null,
         source: input.source,
+        batchId: input.batchId ?? null,
         status: resolution.finalAmount.lte(0) ? 'waived' : 'due',
       },
       include: { category: true },
@@ -911,6 +924,7 @@ async function createFeeRecordCore(db: Db, input: CreateFeeRecordInput): Promise
     categoryName: category.name,
     itemName: buildInvoiceItemName(category.name, resolution),
     dueDate: dueDateForBillingPeriod(billingPeriod, institute?.dueDay ?? DEFAULT_FEE_DUE_DAY),
+    applyCredit: input.applyCredit,
   });
 
   const bypassSummary = toBypassedOverrideSummary(resolution.bypassedOverride);
@@ -980,6 +994,7 @@ async function createFeeRecordCore(db: Db, input: CreateFeeRecordInput): Promise
       status: record.status,
       source: record.source,
       amountSource: record.amountSource,
+      batchId: record.batchId,
     },
     invoiceId: invoice?.id ?? null,
     resolution,
@@ -1015,6 +1030,14 @@ export interface BulkFeePreviewRow {
   billingPeriod: string;
   /** What the save action would do with this combination. */
   outcome: 'create' | 'duplicate' | 'error' | 'deferred';
+  /** Existing FeeRecord when the combination is already billed. */
+  feeRecordId?: string | null;
+  /** Bridged invoice for an already-billed combination (id + current balance). */
+  invoiceId?: string | null;
+  invoiceNo?: string | null;
+  paidAmount?: number | null;
+  invoiceBalance?: number | null;
+  invoiceState?: 'paid' | 'partial' | 'due' | null;
   amount: number | null;
   assignmentAmount: number | null;
   /** Base before proration/discount (assignment, override or manual amount). */
@@ -1036,6 +1059,43 @@ export interface BulkFeePreviewRow {
   proratedDays: number | null;
   totalDays: number | null;
   reason?: string;
+}
+
+type PreviewInvoiceLike = {
+  id: string;
+  invoiceNo: string | null;
+  totalAmount: any;
+  status: string | null;
+  payments: Array<{ amount: any; creditAmount?: any; status?: string | null }>;
+};
+
+function previewInvoiceSnapshot(inv: PreviewInvoiceLike | null | undefined) {
+  if (!inv) {
+    return {
+      invoiceId: null,
+      invoiceNo: null,
+      paidAmount: null,
+      invoiceBalance: null,
+      invoiceState: null,
+    };
+  }
+  const paid = roundMoney(netPaid(inv.payments));
+  const balance = roundMoney(invoiceBalance(inv, inv.payments));
+  const voided = String(inv.status ?? '').toLowerCase() === 'voided';
+  const invoiceState: 'paid' | 'partial' | 'due' | null = voided
+    ? null
+    : balance.lte(0)
+      ? 'paid'
+      : paid.gt(0)
+        ? 'partial'
+        : 'due';
+  return {
+    invoiceId: inv.id,
+    invoiceNo: inv.invoiceNo,
+    paidAmount: paid.toNumber(),
+    invoiceBalance: balance.toNumber(),
+    invoiceState,
+  };
 }
 
 export interface BulkFeePreviewResult {
@@ -1109,7 +1169,20 @@ export async function previewBulkFeeRecords(
                 : []),
             ],
           },
-          select: { id: true, categoryId: true, billingPeriod: true },
+          select: {
+            id: true,
+            categoryId: true,
+            billingPeriod: true,
+            invoice: {
+              select: {
+                id: true,
+                invoiceNo: true,
+                totalAmount: true,
+                status: true,
+                payments: { select: { amount: true, creditAmount: true, status: true } },
+              },
+            },
+          },
         })
       : Promise.resolve([]),
     student
@@ -1125,7 +1198,14 @@ export async function previewBulkFeeRecords(
     student
       ? db.invoice.findMany({
           where: { studentId: student.id, type: 'tuition', billingMonth: { in: uniquePeriods } },
-          select: { id: true, invoiceNo: true, billingMonth: true },
+          select: {
+            id: true,
+            invoiceNo: true,
+            billingMonth: true,
+            totalAmount: true,
+            status: true,
+            payments: { select: { amount: true, creditAmount: true, status: true } },
+          },
         })
       : Promise.resolve([]),
   ]);
@@ -1136,13 +1216,10 @@ export async function previewBulkFeeRecords(
   const existingByKey = new Map(
     existingRecords.map((r) => [`${r.categoryId}::${r.billingPeriod}`, r]),
   );
-  const existingOneTimeByCategory = new Map<string, { id: string; billingPeriod: string }>();
+  const existingOneTimeByCategory = new Map<string, (typeof existingRecords)[number]>();
   for (const record of existingRecords) {
     if (oneTimeCategoryIds.includes(record.categoryId) && !existingOneTimeByCategory.has(record.categoryId)) {
-      existingOneTimeByCategory.set(record.categoryId, {
-        id: record.id,
-        billingPeriod: record.billingPeriod,
-      });
+      existingOneTimeByCategory.set(record.categoryId, record);
     }
   }
   const overridesByCategory = new Map<string, typeof overrides>();
@@ -1151,10 +1228,10 @@ export async function previewBulkFeeRecords(
     list.push(o);
     overridesByCategory.set(o.categoryId, list);
   }
-  const legacyByPeriod = new Map<string, { invoiceNo: string | null }>();
+  const legacyByPeriod = new Map<string, PreviewInvoiceLike>();
   for (const inv of legacyInvoices) {
     if (inv.billingMonth && !legacyByPeriod.has(inv.billingMonth)) {
-      legacyByPeriod.set(inv.billingMonth, { invoiceNo: inv.invoiceNo });
+      legacyByPeriod.set(inv.billingMonth, inv);
     }
   }
 
@@ -1165,6 +1242,12 @@ export async function previewBulkFeeRecords(
   ) => {
     rows.push({
       categoryName: null,
+      feeRecordId: null,
+      invoiceId: null,
+      invoiceNo: null,
+      paidAmount: null,
+      invoiceBalance: null,
+      invoiceState: null,
       amount: null,
       assignmentAmount: null,
       baseAmount: null,
@@ -1221,6 +1304,7 @@ export async function previewBulkFeeRecords(
             ...base,
             outcome: 'error',
             reason: legacyTuitionConflictMessage(billingPeriod, legacy.invoiceNo),
+            ...previewInvoiceSnapshot(legacy),
           });
           continue;
         }
@@ -1233,16 +1317,21 @@ export async function previewBulkFeeRecords(
             ...base,
             outcome: 'duplicate',
             reason: `Already has a one-time ${category.name} charge (${existingOneTime.billingPeriod}).`,
+            feeRecordId: existingOneTime.id,
+            ...previewInvoiceSnapshot(existingOneTime.invoice),
           });
           continue;
         }
       }
-      if (existingByKey.has(`${categoryId}::${billingPeriod}`)) {
+      const existingRecord = existingByKey.get(`${categoryId}::${billingPeriod}`);
+      if (existingRecord) {
         duplicates += 1;
         pushRow({
           ...base,
           outcome: 'duplicate',
           reason: `Already has a ${category.name} record for ${billingPeriod}.`,
+          feeRecordId: existingRecord.id,
+          ...previewInvoiceSnapshot(existingRecord.invoice),
         });
         continue;
       }
@@ -1372,6 +1461,66 @@ export function buildInvoiceItemName(categoryName: string, resolution: AmountRes
 }
 
 /**
+ * Draw down a student's advance credit against an invoice. Creates an internal
+ * 'advance_credit' Payment (no new ledger income: the cash was already booked
+ * when the credit was deposited) and reduces the StudentCredit balance.
+ */
+export async function applyStudentCreditToInvoice(db: Db, invoiceId: string) {
+  const tx = db as Tx;
+  const invoice = await tx.invoice.findUnique({
+    where: { id: invoiceId },
+    select: {
+      id: true,
+      studentId: true,
+      totalAmount: true,
+      status: true,
+      migrationFeeRecordId: true,
+    },
+  });
+  if (!invoice || String(invoice.status ?? '').toLowerCase() === 'voided') return null;
+
+  const creditRows = await tx.$queryRaw<Array<{ id: string; balance: Prisma.Decimal | string | number }>>(
+    Prisma.sql`SELECT id, balance FROM "StudentCredit" WHERE "studentId" = ${invoice.studentId} FOR UPDATE`,
+  );
+  if (!creditRows.length) return null;
+  const balance = money(creditRows[0].balance);
+  if (balance.lte(0)) return null;
+
+  const paidRows = await tx.$queryRaw<Array<{ total: string | number }>>(
+    Prisma.sql`SELECT COALESCE(SUM(amount - "creditAmount"), 0) AS total FROM "Payment" WHERE "invoiceId" = ${invoiceId} AND (status IS NULL OR status = 'active')`,
+  );
+  const remaining = money(invoice.totalAmount).minus(money(paidRows[0]?.total ?? 0));
+  if (remaining.lte(0)) return null;
+
+  const applied = balance.gt(remaining) ? remaining : balance;
+  if (applied.lt('0.01')) return null;
+
+  const idempotencyKey = `credit-apply:${invoiceId}`;
+  const existing = await tx.payment.findUnique({ where: { idempotencyKey } });
+  if (existing) return existing;
+
+  const payment = await tx.payment.create({
+    data: {
+      invoiceId,
+      amount: applied,
+      creditAmount: money(0),
+      method: 'advance_credit',
+      receivedBy: null,
+      idempotencyKey,
+      date: new Date(),
+      feeRecordId: invoice.migrationFeeRecordId ?? null,
+    },
+  });
+  await tx.studentCredit.update({
+    where: { studentId: invoice.studentId },
+    data: { balance: { decrement: applied } },
+  });
+  await recalcInvoiceTx(tx, invoiceId);
+  if (invoice.migrationFeeRecordId) await refreshRecordStatus(tx, invoice.migrationFeeRecordId);
+  return payment;
+}
+
+/**
  * Give a FeeRecord its collectable Invoice (1:1).
  *
  * Payment.invoiceId is required, so a FeeRecord with no Invoice can never take money
@@ -1394,6 +1543,8 @@ export async function ensureInvoiceForRecord(
     /** Invoice line item label; defaults to the category name. */
     itemName?: string;
     dueDate?: Date | null;
+    /** Default true; collect passes false so new bills stay due unless paid. */
+    applyCredit?: boolean;
   },
 ) {
   const total = roundMoney(money(args.amount));
@@ -1414,7 +1565,7 @@ export async function ensureInvoiceForRecord(
         await getAcademicYearStartMonth(db),
       );
 
-  return db.invoice.create({
+  const created = await db.invoice.create({
     data: {
       studentId: args.studentId,
       // 'fee' keeps these out of the legacy tuition generator's dedupe scope.
@@ -1433,6 +1584,14 @@ export async function ensureInvoiceForRecord(
     },
     include: { items: true },
   });
+  if (args.applyCredit !== false) {
+    await applyStudentCreditToInvoice(db, created.id);
+  }
+  const refreshed = await db.invoice.findUnique({
+    where: { id: created.id },
+    include: { items: true },
+  });
+  return refreshed ?? created;
 }
 
 async function resolveStudentClass(db: Db, student: { id: string; class: string; section: string }) {
@@ -1453,11 +1612,11 @@ async function resolveStudentClass(db: Db, student: { id: string; class: string;
 /** Payments are money that has already been received, so the record status is derived from them. */
 export function deriveRecordStatus(
   amount: Prisma.Decimal,
-  payments: Array<{ amount: any; status?: string | null }>,
+  payments: Array<{ amount: any; creditAmount?: any; status?: string | null }>,
 ): string {
   const paid = (payments ?? [])
     .filter((p) => !isVoidedPayment(p))
-    .reduce((s, p) => s.plus(money(p.amount)), money(0));
+    .reduce((s, p) => s.plus(money(p.amount).minus(money(p.creditAmount ?? 0))), money(0));
   const net = roundMoney(money(amount).minus(paid));
   if (money(amount).lte(0) || net.lte(0)) return money(amount).lte(0) ? 'waived' : 'paid';
   return paid.gt(0) ? 'partial' : 'due';
@@ -1472,7 +1631,7 @@ function isVoidedPayment(p: { status?: string | null }): boolean {
 export async function refreshRecordStatus(db: Db, feeRecordId: string) {
   const record = await db.feeRecord.findUnique({
     where: { id: feeRecordId },
-    include: { payments: { select: { amount: true, status: true } } },
+    include: { payments: { select: { amount: true, creditAmount: true, status: true } } },
   });
   if (!record) return null;
   // A voided record is archived: payment recalculation must never revive it.

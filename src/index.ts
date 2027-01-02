@@ -21,6 +21,7 @@ import errorHandler from './middleware/errorHandler';
 import isMissingColumn from './missing-column';
 import { validateGradingBands, defaultComponentConfig } from './grading-validation';
 import {
+  HttpError,
   netPaid,
   invoiceBalance,
   getFeeState,
@@ -42,16 +43,10 @@ import {
   enrollmentForAcademicYear,
   roundMoney as feeRoundMoney,
 } from './fees/shared';
-import { refreshRecordStatus } from './fees/records';
+import { applyStudentCreditToInvoice, refreshRecordStatus } from './fees/records';
+import { recordPaymentTx, syncAdmissionPaymentState } from './fees/payments';
 import feesRouter from './fees/routes';
 import leavesRouter from './leaves/routes';
-
-class HttpError extends Error {
-  constructor(public status: number, message: string) {
-    super(message);
-    this.name = 'HttpError';
-  }
-}
 
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -80,61 +75,6 @@ async function loadAdmissionResult(
   }
   return { student, admissionFeeRecord, invoice };
 }
-
-async function syncAdmissionPaymentState(tx: Prisma.TransactionClient, studentId: string) {
-  const student = await tx.student.findUnique({
-    where: { id: studentId },
-    select: { status: true, admissionStatus: true },
-  });
-  if (!student || student.admissionStatus === 'exempted') return;
-
-  const admissionCategory = await tx.feeCategory.findUnique({
-    where: { code: 'ADMISSION' },
-    select: { id: true },
-  });
-  const admissionRecords = admissionCategory
-    ? await tx.feeRecord.findMany({
-        where: { studentId, categoryId: admissionCategory.id, status: { not: 'voided' } },
-        select: { id: true, amount: true },
-      })
-    : [];
-  const invoiceClauses: Prisma.InvoiceWhereInput[] = [{ type: { in: ['admission', 'package_fee'] } }];
-  if (admissionRecords.length > 0) {
-    invoiceClauses.push({ migrationFeeRecordId: { in: admissionRecords.map((record) => record.id) } });
-  }
-  const invoices = await tx.invoice.findMany({
-    where: { studentId, status: { not: 'voided' }, OR: invoiceClauses },
-    select: {
-      totalAmount: true,
-      payments: { select: { amount: true, status: true } },
-    },
-  });
-  if (invoices.length === 0 && admissionRecords.length === 0) return;
-
-  const totalDue = invoices.length > 0
-    ? invoices.reduce((total, invoice) => total.plus(invoice.totalAmount), money(0))
-    : admissionRecords.reduce((total, record) => total.plus(record.amount), money(0));
-  const totalPaid = invoices.reduce(
-    (total, invoice) => total.plus(netPaid(invoice.payments)),
-    money(0),
-  );
-  const fullyPaid = totalPaid.gte(totalDue);
-  let status = student.status;
-  if (student.status === 'pending_payment' && (totalPaid.gt(0) || totalDue.lte(0))) {
-    status = 'Active';
-  } else if (student.status === 'Active' && totalDue.gt(0) && totalPaid.lte(0)) {
-    status = 'pending_payment';
-  }
-
-  await tx.student.update({
-    where: { id: studentId },
-    data: {
-      ...(status !== student.status ? { status } : {}),
-      admissionStatus: fullyPaid ? 'completed' : 'pending',
-    },
-  });
-}
-
 
 const app = express();
 
@@ -222,11 +162,14 @@ app.get('/', (_req: Request, res: Response) => {
   });
 });
 
-/** Always merged with CORS_ORIGINS so Railway env cannot accidentally drop the production frontend. */
+/** Keep required frontend origins allowed even when deployment environment variables change. */
 const DEFAULT_CORS_ORIGINS = [
   'https://school-management-system-vkqo.vercel.app',
+  'https://jkg-management-system.vercel.app',
   'http://localhost:3000',
   'http://127.0.0.1:3000',
+  'http://localhost:9002',
+  'http://127.0.0.1:9002',
 ];
 
 const extraOrigins = (process.env.CORS_ORIGINS || '')
@@ -241,7 +184,12 @@ const isVercelPreviewOrigin = (origin: string) =>
   /^https:\/\/.*\.vercel\.app$/i.test(origin);
 
 const corsOptions: cors.CorsOptions = {
-  origin: true, // Allow all origins
+  origin: (origin, callback) => {
+    callback(
+      null,
+      !origin || allowedOrigins.has(origin) || isVercelPreviewOrigin(origin),
+    );
+  },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   optionsSuccessStatus: 200,
@@ -489,15 +437,19 @@ const dashStatsCache = new Map<string, { at: number; body: any }>();
 app.get('/dashboard/stats', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   try {
   const user = (req as any).user;  const now = new Date();
-  const todayStart = new Date(now);
-  todayStart.setHours(0, 0, 0, 0);
-  const todayEnd = new Date(todayStart);
-  todayEnd.setDate(todayEnd.getDate() + 1);
+  // All dashboard financial boundaries are Asia/Dhaka calendar days/months,
+  // regardless of the server's own timezone.
+  const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+  const dhakaStartOfDay = (year: number, month1: number, day: number) =>
+    new Date(Date.UTC(year, month1 - 1, day) - DHAKA_OFFSET_MS);
+  const nowParts = dhakaDateParts(now);
+  const todayStart = dhakaStartOfDay(nowParts.year, nowParts.month, nowParts.day);
+  const todayEnd = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
 
   // Attendance.date is a date-only key stored at UTC midnight. Use the day
-  // displayed by the client when supplied; otherwise fall back to server-local today.
+  // displayed by the client when supplied; otherwise fall back to Dhaka today.
   const requestedAttendanceDay = req.query.date === undefined
-    ? localDayKey(now)
+    ? dhakaDateKey(now)
     : String(req.query.date);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(requestedAttendanceDay)) {
     return res.status(400).json({ error: 'Attendance date must use YYYY-MM-DD format' });
@@ -523,6 +475,7 @@ app.get('/dashboard/stats', authMiddleware, authMiddleware, checkRole(['Admin'])
     if (teacher) {
       const classes = await prisma.schoolClass.findMany({
         where: { teacher: { id: teacher.id } },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
         select: { name: true, section: true }
       });
       studentWhere = classes.length > 0
@@ -596,21 +549,34 @@ app.get('/dashboard/stats', authMiddleware, authMiddleware, checkRole(['Admin'])
   ]);
 
   const inactiveStudents = totalStudents - activeStudents;
-  const currentMonth = new Date().getMonth();
-  const currentYear = new Date().getFullYear();
-  const mStart = new Date(currentYear, currentMonth, 1);
-  const mEnd = new Date(currentYear, currentMonth + 1, 1);
+  const currentYear = nowParts.year;
+  const currentMonth = nowParts.month - 1; // 0-based month index
+  const dhakaMonthKey = (year: number, monthIndex: number) => {
+    const d = new Date(Date.UTC(year, monthIndex, 1));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+  };
+  const mEnd = new Date(Date.UTC(currentYear, currentMonth + 1, 1) - DHAKA_OFFSET_MS);
+  const todayKey = dhakaDateKey(now);
+  const currentMonthKey = billingMonthStr(currentYear, currentMonth + 1);
 
   // All ledger sums (month / today / 6-month / daily / yearly) come from ONE
-  // bounded read + JS bucketing. ledgerEntry has no createdAt index, so the
-  // old per-bucket aggregates (~100 full table scans per load) were the main
-  // dashboard bottleneck.
-  const histFloor = new Date(currentYear, currentMonth - 5, 1);
-  const [recentEntries, allTimeIncome, allTimeExpense] = await Promise.all([
-    prisma.ledgerEntry.findMany({
-      where: { ...ACTIVE_LEDGER, createdAt: { gte: histFloor } },
-      select: { type: true, amount: true, createdAt: true },
-    }),
+  // bounded SQL aggregation (grouped by Dhaka calendar day) + JS bucketing.
+  // Buckets use the transaction date, not the row's entry time, and Dhaka
+  // calendar boundaries so a UTC server cannot shift entries into the wrong day/month.
+  const histFloor = new Date(
+    Date.UTC(currentYear, Math.min(currentMonth - 5, 0), 1) - DHAKA_OFFSET_MS,
+  );
+  const [ledgerRows, allTimeIncome, allTimeExpense] = await Promise.all([
+    prisma.$queryRaw<Array<{ dayKey: string; type: string; total: Prisma.Decimal | string | number }>>`
+      SELECT to_char(("date" AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Dhaka', 'YYYY-MM-DD') AS "dayKey",
+             "type",
+             SUM("amount") AS total
+      FROM "LedgerEntry"
+      WHERE "reversedAt" IS NULL
+        AND "date" >= ${histFloor}
+        AND "date" < ${mEnd}
+      GROUP BY 1, 2
+    `,
     prisma.ledgerEntry.aggregate({
       _sum: { amount: true },
       where: { ...ACTIVE_LEDGER, type: 'income' }
@@ -629,51 +595,51 @@ app.get('/dashboard/stats', authMiddleware, authMiddleware, checkRole(['Admin'])
   // Build 6-month history buckets (oldest -> newest).
   const historyRanges = Array.from({ length: 6 }, (_, k) => {
     const i = 5 - k;
+    const monthIndex = currentMonth - i;
     return {
-      histStart: new Date(currentYear, currentMonth - i, 1),
-      histEnd: new Date(currentYear, currentMonth - i + 1, 1),
+      key: dhakaMonthKey(currentYear, monthIndex),
+      // Keep the existing response date convention (local midnight of the month).
+      date: new Date(currentYear, monthIndex, 1),
     };
   });
-  const histIncByKey = new Map<number, number>(historyRanges.map((r) => [r.histStart.getTime(), 0]));
-  const histExpByKey = new Map<number, number>(historyRanges.map((r) => [r.histStart.getTime(), 0]));
+  const histIncByKey = new Map<string, number>(historyRanges.map((r) => [r.key, 0]));
+  const histExpByKey = new Map<string, number>(historyRanges.map((r) => [r.key, 0]));
   // Daily history for the current month (day 1 -> today).
-  const todayDay = new Date().getDate();
+  const todayDay = nowParts.day;
   const dailyInc = new Array<number>(todayDay).fill(0);
   const dailyExp = new Array<number>(todayDay).fill(0);
   // Yearly history for the current year (Jan -> current month).
   const yearlyInc = new Array<number>(currentMonth + 1).fill(0);
   const yearlyExp = new Array<number>(currentMonth + 1).fill(0);
 
-  const mStartT = mStart.getTime();
-  const mEndT = mEnd.getTime();
-  const todayStartT = todayStart.getTime();
-  const todayEndT = todayEnd.getTime();
-  for (const e of recentEntries) {
-    const amt = num(e.amount);
-    const d = new Date(e.createdAt);
-    const t = d.getTime();
-    const isInc = e.type === 'income';
-    if (t >= mStartT && t < mEndT) {
-      if (isInc) monthIncomeAmt += amt; else monthExpenseAmt += amt;
-    }
-    if (t >= todayStartT && t < todayEndT) {
+  for (const row of ledgerRows) {
+    const amt = num(row.total);
+    const [yStr, mStr, dStr] = String(row.dayKey).split('-');
+    const y = Number(yStr);
+    const m = Number(mStr);
+    const d = Number(dStr);
+    const isInc = row.type === 'income';
+    const monthKey = `${yStr}-${mStr}`;
+    if (String(row.dayKey) === todayKey) {
       if (isInc) todayIncomeAmt += amt; else todayExpenseAmt += amt;
     }
-    const monthKey = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+    if (monthKey === currentMonthKey) {
+      if (isInc) monthIncomeAmt += amt; else monthExpenseAmt += amt;
+    }
     if (histIncByKey.has(monthKey)) {
       if (isInc) histIncByKey.set(monthKey, (histIncByKey.get(monthKey) ?? 0) + amt);
       else histExpByKey.set(monthKey, (histExpByKey.get(monthKey) ?? 0) + amt);
     }
-    if (d.getFullYear() === currentYear && d.getMonth() === currentMonth && d.getDate() >= 1 && d.getDate() <= todayDay) {
-      if (isInc) dailyInc[d.getDate() - 1] += amt; else dailyExp[d.getDate() - 1] += amt;
+    if (y === currentYear && m === currentMonth + 1 && d >= 1 && d <= todayDay) {
+      if (isInc) dailyInc[d - 1] += amt; else dailyExp[d - 1] += amt;
     }
-    if (d.getFullYear() === currentYear && d.getMonth() <= currentMonth) {
-      if (isInc) yearlyInc[d.getMonth()] += amt; else yearlyExp[d.getMonth()] += amt;
+    if (y === currentYear && m - 1 <= currentMonth) {
+      if (isInc) yearlyInc[m - 1] += amt; else yearlyExp[m - 1] += amt;
     }
   }
 
-  const historyIncome = historyRanges.map((r) => ({ date: r.histStart, amount: round2(histIncByKey.get(r.histStart.getTime()) ?? 0) }));
-  const historyExpense = historyRanges.map((r) => ({ date: r.histStart, amount: round2(histExpByKey.get(r.histStart.getTime()) ?? 0) }));
+  const historyIncome = historyRanges.map((r) => ({ date: r.date, amount: round2(histIncByKey.get(r.key) ?? 0) }));
+  const historyExpense = historyRanges.map((r) => ({ date: r.date, amount: round2(histExpByKey.get(r.key) ?? 0) }));
   const dailyIncome = dailyInc.map((amount, idx) => ({ date: new Date(currentYear, currentMonth, idx + 1), amount: round2(amount) }));
   const dailyExpense = dailyExp.map((amount, idx) => ({ date: new Date(currentYear, currentMonth, idx + 1), amount: round2(amount) }));
   const yearlyIncome = yearlyInc.map((amount, m) => ({ date: new Date(currentYear, m, 1), amount: round2(amount) }));
@@ -694,44 +660,69 @@ app.get('/dashboard/stats', authMiddleware, authMiddleware, checkRole(['Admin'])
     _count: { id: true }
   });
 
-  const feeInvoices = await prisma.invoice.findMany({
-    select: {
-      totalAmount: true,
-      dueDate: true,
-      billingMonth: true,
-      payments: { select: { amount: true, status: true, date: true } }
-    }
-  });
-  // Void-aware fee stats (mirrors /finance/fees/summary). Invoices are the
-  // single source of truth; feesDue = total outstanding, feeOverdue is the
-  // subset past dueDate, feeExpectedMonth = outstanding on the current
-  // billing month's generated invoices, feeCollectedToday + todayTransactions
-  // = non-voided payments received today.
-  let feesDue = money(0);
-  let feesCollected = money(0);
-  let feeOverdue = money(0);
-  let feeExpectedMonth = money(0);
-  let feeCollectedToday = money(0);
-  let feeTodayTransactions = 0;
-  const todayKey = localDayKey(now);
-  const currentMonthKey = billingMonthStr(now.getFullYear(), now.getMonth() + 1);
-  for (const inv of feeInvoices) {
-    const paid = netPaid(inv.payments);
-    feesCollected = feesCollected.plus(paid);
-    const balance = money(inv.totalAmount).minus(paid);
-    if (balance.gt(0)) {
-      feesDue = feesDue.plus(balance);
-      if (getFeeState(balance, inv.dueDate, now) === 'OVERDUE') feeOverdue = feeOverdue.plus(balance);
-      if (inv.billingMonth === currentMonthKey) feeExpectedMonth = feeExpectedMonth.plus(balance);
-    }
-    for (const p of inv.payments) {
-      if (isVoided(p)) continue;
-      if (localDayKey(new Date(p.date)) === todayKey) {
-        feeCollectedToday = feeCollectedToday.plus(p.amount);
-        feeTodayTransactions += 1;
-      }
-    }
-  }
+  // Void-aware fee stats (mirrors /finance/fees/summary) aggregated in SQL so
+  // the dashboard never loads the whole invoice/payment history on each visit.
+  // feesDue = total outstanding, feeOverdue = the subset past dueDate,
+  // feeExpectedMonth = outstanding on the current Dhaka billing month,
+  // feeCollectedToday + todayTransactions = cash received today in Dhaka.
+  const [feeBalanceRows, feeTodayRows] = await Promise.all([
+    prisma.$queryRaw<Array<{
+      feesDue: Prisma.Decimal | string | number;
+      feesCollected: Prisma.Decimal | string | number;
+      feeOverdue: Prisma.Decimal | string | number;
+      feeExpectedMonth: Prisma.Decimal | string | number;
+    }>>`
+      WITH invoice_balances AS (
+        SELECT
+          i.id,
+          i."billingMonth",
+          i."dueDate",
+          COALESCE(SUM(
+            CASE WHEN LOWER(COALESCE(p.status, '')) NOT IN ('voided', 'refunded')
+              THEN p.amount - p."creditAmount" ELSE 0 END
+          ), 0) AS paid,
+          GREATEST(
+            i."totalAmount" - COALESCE(SUM(
+              CASE WHEN LOWER(COALESCE(p.status, '')) NOT IN ('voided', 'refunded')
+                THEN p.amount - p."creditAmount" ELSE 0 END
+            ), 0),
+            0
+          ) AS balance
+        FROM "Invoice" i
+        LEFT JOIN "Payment" p ON p."invoiceId" = i.id
+        WHERE LOWER(COALESCE(i.status, '')) <> 'voided'
+        GROUP BY i.id, i."billingMonth", i."dueDate", i."totalAmount"
+      )
+      SELECT
+        COALESCE(SUM(balance), 0) AS "feesDue",
+        COALESCE(SUM(paid), 0) AS "feesCollected",
+        COALESCE(SUM(CASE
+          WHEN balance > 0 AND "dueDate" IS NOT NULL AND "dueDate" < ${todayStart}
+          THEN balance ELSE 0 END), 0) AS "feeOverdue",
+        COALESCE(SUM(CASE
+          WHEN balance > 0 AND "billingMonth" = ${currentMonthKey}
+          THEN balance ELSE 0 END), 0) AS "feeExpectedMonth"
+      FROM invoice_balances
+    `,
+    prisma.$queryRaw<Array<{ amount: Prisma.Decimal | string | number; count: number }>>`
+      SELECT
+        COALESCE(SUM(p.amount), 0) AS amount,
+        COUNT(*)::int AS count
+      FROM "Payment" p
+      JOIN "Invoice" i ON i.id = p."invoiceId"
+      WHERE LOWER(COALESCE(p.status, '')) NOT IN ('voided', 'refunded')
+        AND LOWER(COALESCE(i.status, '')) <> 'voided'
+        AND COALESCE(p.method, '') <> 'advance_credit'
+        AND p."date" >= ${todayStart}
+        AND p."date" < ${todayEnd}
+    `,
+  ]);
+  const feesDue = money(feeBalanceRows[0]?.feesDue);
+  const feesCollected = money(feeBalanceRows[0]?.feesCollected);
+  const feeOverdue = money(feeBalanceRows[0]?.feeOverdue);
+  const feeExpectedMonth = money(feeBalanceRows[0]?.feeExpectedMonth);
+  const feeCollectedToday = money(feeTodayRows[0]?.amount);
+  const feeTodayTransactions = Number(feeTodayRows[0]?.count ?? 0);
 
   const incomeTotal = money(allTimeIncome._sum.amount);
   const expenseTotal = money(allTimeExpense._sum.amount);
@@ -1009,6 +1000,7 @@ app.get('/dashboard/attendance/absentees', authMiddleware, authMiddleware, check
       if (!teacher) return res.json({ date: requested, absentees: [] });
       const classes = await prisma.schoolClass.findMany({
         where: { teacher: { id: teacher.id } },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
         select: { name: true, section: true }
       });
       if (classes.length === 0) return res.json({ date: requested, absentees: [] });
@@ -1070,9 +1062,11 @@ app.get('/dashboard/financial-details', authMiddleware, authMiddleware, checkRol
 
   // Dhaka calendar month bounds (Asia/Dhaka = UTC+6 year-round).
   const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+  // Filter by the transaction date (same field the reports use), not the time
+  // the row happened to be typed into the system.
   const dateFilter = month && year
     ? {
-        createdAt: {
+        date: {
           gte: new Date(Date.UTC(year, month - 1, 1) - DHAKA_OFFSET_MS),
           lt: new Date(Date.UTC(year, month, 1) - DHAKA_OFFSET_MS),
         },
@@ -1107,7 +1101,7 @@ app.get('/dashboard/financial-details', authMiddleware, authMiddleware, checkRol
       }),
       prisma.ledgerEntry.findMany({
         where,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
         take: limit
       })
     ]);
@@ -1135,6 +1129,7 @@ app.get('/students', authMiddleware, authMiddleware, checkRole(['Admin', 'Teache
     if (teacher) {
       const classes = await prisma.schoolClass.findMany({
         where: { teacher: { id: teacher.id } },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
         select: { name: true, section: true }
       });
       if (classes.length === 0) {
@@ -1209,6 +1204,7 @@ app.get('/students/birthdays', authMiddleware, authMiddleware, checkRole(['Admin
       if (!teacher) return res.json({ today: startOfTodayISO(), days, birthdays: [] });
       const classes = await prisma.schoolClass.findMany({
         where: { teacher: { id: teacher.id } },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
         select: { name: true, section: true }
       });
       if (classes.length === 0) return res.json({ today: startOfTodayISO(), days, birthdays: [] });
@@ -1455,6 +1451,10 @@ app.post('/students', authMiddleware, checkRole(['Admin']), async (req: Request,
   // Ensure uniqueness (simple retry logic or just hope for best? Better to check)
   // For now, let's assume it's unique enough or the DB will throw an error. 
   // If DB throws error, we should catch it.
+  const admissionDate = parsed.data.admissionDate || new Date();
+  const resolvedAcademicYear =
+    parsed.data.academicYear ||
+    academicYearForDate(admissionDate, await getAcademicYearStartMonth(prisma));
 
   try {
     const data: any = {
@@ -1463,7 +1463,7 @@ app.post('/students', authMiddleware, checkRole(['Admin']), async (req: Request,
       section: parsed.data.section || '',
       gender: parsed.data.gender || 'Other',
       roll: parsed.data.roll || 0,
-      admissionDate: parsed.data.admissionDate || new Date(),
+      admissionDate,
       bloodGroup: parsed.data.bloodGroup || '',
       religion: parsed.data.religion || '',
       banglaName: parsed.data.banglaName || '',
@@ -1479,7 +1479,7 @@ app.post('/students', authMiddleware, checkRole(['Admin']), async (req: Request,
       birthCertNo: parsed.data.birthCertNo || '',
       siblingsCount: parsed.data.siblingsCount ?? 0,
       address: parsed.data.address || '',
-      academicYear: parsed.data.academicYear || '',
+      academicYear: resolvedAcademicYear,
       shift: parsed.data.shift || '',
       avatar: parsed.data.avatar || '',
       status: parsed.data.status || 'Active'
@@ -1513,7 +1513,7 @@ app.post('/students', authMiddleware, checkRole(['Admin']), async (req: Request,
         birthCertNo: parsed.data.birthCertNo || '',
         siblingsCount: parsed.data.siblingsCount ?? 0,
         address: parsed.data.address || '',
-        academicYear: parsed.data.academicYear || '',
+        academicYear: resolvedAcademicYear,
         shift: parsed.data.shift || '',
         avatar: parsed.data.avatar || '',
         status: parsed.data.status || 'Active'
@@ -1677,15 +1677,19 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
 
     const students = await prisma.student.findMany({
       where: { id: { in: requestedIds } },
-      select: { id: true, name: true, admissionNo: true, class: true, section: true, roll: true, academicYear: true, status: true },
+      select: { id: true, name: true, admissionNo: true, class: true, section: true, roll: true, academicYear: true, admissionDate: true, status: true },
     });
     const studentMap = new Map(students.map(s => [s.id, s]));
+    const startMonth = await getAcademicYearStartMonth(prisma);
+    const effectiveAcademicYear = (student: { academicYear: string | null; admissionDate: Date }) =>
+      normalizeAcademicYear(student.academicYear)
+      ?? academicYearForDate(student.admissionDate, startMonth);
 
     for (const p of promotions) {
       const student = studentMap.get(p.studentId);
       if (!student || p.action === 'graduate') continue;
 
-      const currentYear = normalizeAcademicYear(student.academicYear);
+      const currentYear = effectiveAcademicYear(student);
       const targetYear = p.newAcademicYear!;
       const nextYear = currentYear
         ? normalizeAcademicYear(`${Number(currentYear.slice(0, 4)) + 1}`)
@@ -1777,7 +1781,6 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
       });
     }
 
-    const startMonth = await getAcademicYearStartMonth(prisma);
     const result = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw(Prisma.sql`
         SELECT id FROM "Student"
@@ -1787,7 +1790,7 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
       `);
       const lockedStudents = await tx.student.findMany({
         where: { id: { in: requestedIds } },
-        select: { id: true, name: true, admissionNo: true, class: true, section: true, roll: true, academicYear: true, status: true },
+        select: { id: true, name: true, admissionNo: true, class: true, section: true, roll: true, academicYear: true, admissionDate: true, status: true },
       });
       const lockedStudentMap = new Map(lockedStudents.map((student) => [student.id, student]));
       const skippedStudents: Array<{ studentId: string; studentName: string; reason: string }> = [];
@@ -1829,7 +1832,7 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
           continue;
         }
 
-        const currentYear = normalizeAcademicYear(student.academicYear);
+        const currentYear = effectiveAcademicYear(student);
         const targetYear = promotion.newAcademicYear!;
         const nextYear = currentYear
           ? normalizeAcademicYear(`${Number(currentYear.slice(0, 4)) + 1}`)
@@ -1932,7 +1935,8 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
         );
         const nextRoll = (existing._max.roll ?? 0) + 1;
         for (const [index, item] of group.entries()) {
-          const { start, end } = academicYearRange(item.student.academicYear, startMonth);
+          const sourceAcademicYear = effectiveAcademicYear(item.student);
+          const { start, end } = academicYearRange(sourceAcademicYear, startMonth);
           const movesToDifferentFeeClass =
             item.student.class !== item.newClass || item.student.section !== item.newSection;
           const closesAt = item.sectionChange || !movesToDifferentFeeClass
@@ -1972,7 +1976,7 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
           await tx.studentAcademicRecord.create({
             data: {
               studentId: item.student.id,
-              academicYear: normalizeAcademicYear(item.student.academicYear) ?? '',
+              academicYear: sourceAcademicYear,
               class: item.student.class,
               section: item.student.section,
               roll: item.student.roll,
@@ -1987,7 +1991,8 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
       }
 
       for (const { student } of graduateItems) {
-        const { start, end } = academicYearRange(student.academicYear, startMonth);
+        const sourceAcademicYear = effectiveAcademicYear(student);
+        const { start, end } = academicYearRange(sourceAcademicYear, startMonth);
         await tx.student.update({
           where: { id: student.id },
           data: { status: 'Graduated', roll: 0 },
@@ -1995,7 +2000,7 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
         await tx.studentAcademicRecord.create({
           data: {
             studentId: student.id,
-            academicYear: normalizeAcademicYear(student.academicYear) ?? '',
+            academicYear: sourceAcademicYear,
             class: student.class,
             section: student.section,
             roll: student.roll,
@@ -2006,7 +2011,8 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
         });
       }
       for (const item of retainItems) {
-        const { start, end } = academicYearRange(item.student.academicYear, startMonth);
+        const sourceAcademicYear = effectiveAcademicYear(item.student);
+        const { start, end } = academicYearRange(sourceAcademicYear, startMonth);
         await tx.student.update({
           where: { id: item.student.id },
           data: { academicYear: item.newAcademicYear },
@@ -2014,7 +2020,7 @@ app.post('/students/promote', authMiddleware, checkRole(['Admin']), async (req: 
         await tx.studentAcademicRecord.create({
           data: {
             studentId: item.student.id,
-            academicYear: normalizeAcademicYear(item.student.academicYear) ?? '',
+            academicYear: sourceAcademicYear,
             class: item.student.class,
             section: item.student.section,
             roll: item.student.roll,
@@ -2296,6 +2302,24 @@ app.get('/students/:id/fees', authMiddleware, checkRole(['Admin']), async (req: 
   } catch (error: any) {
     console.error('Error fetching student fees:', error);
     res.status(500).json({ error: 'Failed to fetch student fees', details: error.message });
+  }
+});
+
+// Advance credit balance for a student (overpayments and their remaining value).
+app.get('/students/:id/credit', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  try {
+    const credit = await prisma.studentCredit.findUnique({
+      where: { studentId: req.params.id },
+      select: { studentId: true, balance: true, updatedAt: true },
+    });
+    res.json({
+      studentId: req.params.id,
+      balance: credit ? feeRoundMoney(credit.balance).toNumber() : 0,
+      updatedAt: credit?.updatedAt ?? null,
+    });
+  } catch (error: any) {
+    console.error('Error fetching student credit:', error);
+    res.status(500).json({ error: 'Failed to fetch student credit', details: error.message });
   }
 });
 
@@ -4275,14 +4299,50 @@ app.post('/results/:examId/status', authMiddleware, checkRole(['Admin']), async 
 // class+section+subject. Used as a publish-time integrity gate so an exam with
 // impossible totals (e.g. 519/450) cannot be published.
 async function countResultOverMax(examId: string): Promise<number> {
-  const [schedules, results, students, classes] = await Promise.all([
+  const exam = await prisma.exam.findUnique({
+    where: { id: examId },
+    select: { academicYear: true, startDate: true },
+  });
+  const [schedules, results, rawStudents, classes] = await Promise.all([
     prisma.examSchedule.findMany({ where: { examId }, include: { subject: true } }),
     prisma.result.findMany({ where: { examId } }),
-    prisma.student.findMany({ select: { id: true, class: true, section: true } }),
-    prisma.schoolClass.findMany({ select: { id: true, name: true, section: true } }),
+    prisma.student.findMany({
+      select: { id: true, class: true, section: true, roll: true, academicYear: true, createdAt: true },
+    }),
+    prisma.schoolClass.findMany({
+      select: { id: true, name: true, section: true },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
+    }),
   ]);
+  const studentIds = rawStudents.map((s) => s.id);
+  const academicRecords = studentIds.length
+    ? await prisma.studentAcademicRecord.findMany({
+        where: { studentId: { in: studentIds } },
+        select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
+        orderBy: { createdAt: 'asc' },
+      })
+    : [];
+  const recordsByStudent = new Map<string, typeof academicRecords>();
+  for (const record of academicRecords) {
+    const list = recordsByStudent.get(record.studentId) ?? [];
+    list.push(record);
+    recordsByStudent.set(record.studentId, list);
+  }
   const classIdByNameSection = new Map(classes.map((c) => [c.name + '|' + c.section, c.id]));
-  const studentClassId = new Map(students.map((s) => [s.id, classIdByNameSection.get(s.class + '|' + s.section) || '']));
+  // Resolve each student's class for the exam's academic year, not where they
+  // are currently enrolled (they may have been promoted since the exam).
+  const studentClassId = new Map(
+    rawStudents.map((student) => {
+      const enrollment = enrollmentForAcademicYear(
+        student,
+        recordsByStudent.get(student.id) ?? [],
+        exam?.academicYear,
+        exam?.startDate,
+      );
+      if (!enrollment) return [student.id, ''];
+      return [student.id, classIdByNameSection.get(enrollment.class + '|' + (enrollment.section ?? '')) || ''];
+    }),
+  );
   const scheduleByKey = new Map(schedules.map((s) => [(s.classId || '') + '|' + s.subjectId, s]));
 
   let overMax = 0;
@@ -4446,12 +4506,50 @@ app.get('/results/:examId/validation', authMiddleware, checkRole(['Admin']), asy
     const exam = await prisma.exam.findUnique({ where: { id: examId } });
     if (!exam) return res.status(404).json({ error: 'Exam not found' });
 
-    const [schedules, results, students, allGrading] = await Promise.all([
+    const [schedules, results, rawStudents, allGrading] = await Promise.all([
       prisma.examSchedule.findMany({ where: { examId }, include: { subject: true, class: true } }),
       prisma.result.findMany({ where: { examId }, include: { student: true } }),
-      prisma.student.findMany({ select: { id: true, name: true, class: true, section: true } }),
+      prisma.student.findMany({
+        select: { id: true, name: true, class: true, section: true, roll: true, academicYear: true, status: true },
+      }),
       prisma.gradingSystem.findMany({ orderBy: { minPercent: 'desc' } })
     ]);
+
+    // Validation must evaluate students in the class/section they were enrolled
+    // in for THIS exam's academic year, not wherever they have since been
+    // promoted. Historical StudentAcademicRecord rows hold the earlier
+    // enrollment (the Student row holds the newest one).
+    const rawStudentIds = rawStudents.map((s) => s.id);
+    const academicRecords = rawStudentIds.length
+      ? await prisma.studentAcademicRecord.findMany({
+          where: { studentId: { in: rawStudentIds } },
+          select: { studentId: true, academicYear: true, class: true, section: true, roll: true, createdAt: true },
+          orderBy: { createdAt: 'asc' },
+        })
+      : [];
+    const academicRecordsByStudent = new Map<string, typeof academicRecords>();
+    for (const record of academicRecords) {
+      const list = academicRecordsByStudent.get(record.studentId) ?? [];
+      list.push(record);
+      academicRecordsByStudent.set(record.studentId, list);
+    }
+    const students = rawStudents
+      .map((student) => {
+        const enrollment = enrollmentForAcademicYear(
+          student,
+          academicRecordsByStudent.get(student.id) ?? [],
+          exam.academicYear,
+          exam.startDate,
+        );
+        if (!enrollment) return null;
+        return {
+          ...student,
+          class: enrollment.class,
+          section: enrollment.section ?? '',
+          roll: enrollment.roll ?? student.roll,
+        };
+      })
+      .filter((student): student is NonNullable<typeof student> => student !== null);
 
     const issues: any[] = [];
     // Subject list that should have marks (only subjects scheduled for this exam).
@@ -4611,7 +4709,7 @@ app.get('/results/:examId/validation', authMiddleware, checkRole(['Admin']), asy
     // Only cover grade+section groups that are scheduled (all sections when a global schedule exists).
     const classSet = new Set<string>();
     if (hasGlobalSchedule) {
-      for (const s of students) if (s.class && s.section) classSet.add(keyOf(s.class, s.section));
+      for (const s of students) if (s.class) classSet.add(keyOf(s.class, s.section));
     }
     // also include grade+section groups that appear only in schedules
     for (const sch of schedules) if (sch.class?.name) classSet.add(keyOf(sch.class.name, sch.class.section));
@@ -5860,7 +5958,9 @@ app.post('/exam-presets/apply', authMiddleware, checkRole(['Admin']), async (req
       ? d.selectedClasses
       : preset.classes.map((c) => ({ className: c.className, section: c.section }));
 
-    const allClasses = await prisma.schoolClass.findMany();
+    const allClasses = await prisma.schoolClass.findMany({
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
+    });
     const resolved: Array<{ pcId: string; classId: string | null; className: string; section: string | null; subjects: any[] }> = [];
     for (const t of targets) {
       const pc = preset.classes.find((c) => c.className === t.className && (c.section || null) === (t.section || null));
@@ -6035,7 +6135,10 @@ app.post('/exam-presets/save-from-exam', authMiddleware, checkRole(['Admin']), a
       (groups[key] ||= { className: className === '_all' ? '' : className, section, rows: [] }).rows.push(s);
     }
 
-    const availableClasses = await prisma.schoolClass.findMany({ select: { name: true, section: true } });
+    const availableClasses = await prisma.schoolClass.findMany({
+      select: { name: true, section: true },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
+    });
 
     const preset = await prisma.examPreset.create({
       data: {
@@ -6214,13 +6317,37 @@ app.put('/teachers/:id', authMiddleware, checkRole(['Admin']), async (req: Reque
 app.delete('/teachers/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { id } = req.params;
   try {
-    await prisma.$transaction([
-      prisma.teacherSalary.deleteMany({ where: { teacherId: id } }),
-      prisma.teacherAttendance.deleteMany({ where: { teacherId: id } }),
-      prisma.teacher.delete({ where: { id } }),
-    ]);
+    await prisma.$transaction(async (tx) => {
+      const teacher = await tx.teacher.findUnique({ where: { id }, select: { id: true } });
+      if (!teacher) throw new HttpError(404, 'Teacher not found');
+      // Deleting a teacher cascades to salary records; never remove paid
+      // salaries (or rows with ledger entries) while leaving their expenses behind.
+      const salaries = await tx.teacherSalary.findMany({
+        where: { teacherId: id },
+        select: { id: true, status: true },
+      });
+      if (salaries.some((s) => s.status === 'Paid')) {
+        throw new HttpError(409, 'This teacher has paid salary records and cannot be deleted.');
+      }
+      const salaryIds = salaries.map((s) => s.id);
+      if (salaryIds.length) {
+        const ledger = await tx.ledgerEntry.findFirst({
+          where: { type: 'expense', referenceInvoice: { in: salaryIds } },
+          select: { id: true },
+        });
+        if (ledger) {
+          throw new HttpError(409, 'This teacher has salary ledger entries and cannot be deleted.');
+        }
+      }
+      await tx.teacherSalary.deleteMany({ where: { teacherId: id } });
+      await tx.teacherAttendance.deleteMany({ where: { teacherId: id } });
+      await tx.teacher.delete({ where: { id } });
+    });
     res.status(204).send();
   } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
     if (error.code === 'P2025') {
       return res.status(404).json({ error: 'Teacher not found' });
     }
@@ -6243,7 +6370,7 @@ app.get('/salaries', authMiddleware, authMiddleware, checkRole(['Admin']), async
 
 app.post('/salaries/process', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const schema = z.object({
-    year: z.number().int(),
+    year: z.number().int().min(2000).max(2100),
     month: z.number().int().min(0).max(11),
     teacherIds: z.array(z.string()).nonempty(),
     baseSalary: z.number().positive().optional()
@@ -6252,30 +6379,79 @@ app.post('/salaries/process', authMiddleware, checkRole(['Admin']), async (req: 
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
   const { year, month, teacherIds, baseSalary } = parsed.data;
   const paymentDate = new Date(year, month, 28);
-  const teachers = await prisma.teacher.findMany({ where: { id: { in: teacherIds } } });
-  const newRecords = await prisma.$transaction(
-    teachers.map(t => {
-      // Use teacher's actual salary, or fallback to provided baseSalary, or default to 3000
-      const salary = t.salary ?? baseSalary ?? 3000;
-      return prisma.teacherSalary.create({
-        data: {
-          teacherId: t.id,
-          baseSalary: salary,
-          bonus: 0,
-          deductions: 0,
-          netSalary: salary,
-          paymentDate,
-          status: 'Pending',
-        },
-      });
-    })
-  );
-  res.status(201).json(newRecords);
+  const salaryMonth = month + 1;
+  const periodKey = `${year}-${String(salaryMonth).padStart(2, '0')}`;
+  const teachers = (await prisma.teacher.findMany({ where: { id: { in: teacherIds } } }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  try {
+    const records = await prisma.$transaction(async (tx) => {
+      const out: any[] = [];
+      for (const t of teachers) {
+        // Serialize payroll processing per teacher+month so two concurrent
+        // requests cannot both pass the existence check.
+        await tx.$queryRaw<Array<{ locked: string }>>`
+          SELECT pg_advisory_xact_lock(hashtext(${`teacher-salary:${t.id}:${periodKey}`}))::text AS locked
+        `;
+        const existing = await tx.teacherSalary.findFirst({
+          where: {
+            teacherId: t.id,
+            OR: [{ periodKey }, { salaryYear: year, salaryMonth }],
+          },
+          orderBy: { createdAt: 'asc' },
+        });
+        if (existing) {
+          out.push(existing);
+          continue;
+        }
+        const salaryValue = t.salary ?? (baseSalary !== undefined ? money(baseSalary) : null);
+        if (salaryValue == null) {
+          throw new HttpError(400, `No salary configured for teacher ${t.name}. Provide baseSalary.`);
+        }
+        const created = await tx.teacherSalary.create({
+          data: {
+            teacherId: t.id,
+            baseSalary: salaryValue,
+            bonus: 0,
+            deductions: 0,
+            netSalary: salaryValue,
+            paymentDate,
+            status: 'Pending',
+            salaryYear: year,
+            salaryMonth,
+            periodKey,
+          },
+        });
+        out.push(created);
+      }
+      return out;
+    }, { maxWait: 5000, timeout: 30000 });
+    res.status(201).json(records);
+  } catch (error: any) {
+    if (error instanceof HttpError) return res.status(error.status).json({ error: error.message });
+    console.error('Process salaries error:', error);
+    res.status(500).json({ error: 'Failed to process salaries', details: error.message });
+  }
 });
 
 app.post('/salaries/:id/pay', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { id } = req.params;
   const result = await prisma.$transaction(async (tx) => {
+    const salary = await tx.teacherSalary.findUnique({ where: { id } });
+    if (!salary) throw new HttpError(404, 'Salary record not found');
+
+    // Serialize pay/process for the same person+month so two duplicate legacy
+    // records cannot both be paid concurrently.
+    const periodKey = salary.periodKey ?? (
+      salary.salaryYear != null && salary.salaryMonth != null
+        ? `${salary.salaryYear}-${String(salary.salaryMonth).padStart(2, '0')}`
+        : null
+    );
+    if (periodKey) {
+      await tx.$queryRaw<Array<{ locked: string }>>`
+        SELECT pg_advisory_xact_lock(hashtext(${`teacher-salary:${salary.teacherId}:${periodKey}`}))::text AS locked
+      `;
+    }
+
     // Check if payment ledger entry already exists to prevent double-counting
     const existingLedger = await tx.ledgerEntry.findFirst({
       where: {
@@ -6288,8 +6464,22 @@ app.post('/salaries/:id/pay', authMiddleware, authMiddleware, checkRole(['Admin'
       throw new HttpError(400, 'Payment has already been recorded');
     }
 
-    const salary = await tx.teacherSalary.findUnique({ where: { id } });
-    if (!salary) throw new HttpError(404, 'Salary record not found');
+    // A duplicate legacy record for the same teacher/month must not also be paid.
+    if (salary.salaryYear != null && salary.salaryMonth != null) {
+      const otherPaid = await tx.teacherSalary.findFirst({
+        where: {
+          id: { not: salary.id },
+          teacherId: salary.teacherId,
+          salaryYear: salary.salaryYear,
+          salaryMonth: salary.salaryMonth,
+          status: 'Paid',
+        },
+        select: { id: true },
+      });
+      if (otherPaid) {
+        throw new HttpError(409, 'Another salary for this teacher in the same month is already paid.');
+      }
+    }
 
     // Conditional claim: concurrent pay requests can only create one ledger row.
     const claimed = await tx.teacherSalary.updateMany({
@@ -6323,9 +6513,36 @@ app.post('/salaries/:id/pay', authMiddleware, authMiddleware, checkRole(['Admin'
 app.delete('/salaries/:id', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { id } = req.params;
   try {
-    await prisma.teacherSalary.delete({ where: { id } });
+    await prisma.$transaction(async (tx) => {
+      // Lock the row first so a concurrent pay cannot flip it to Paid between
+      // these checks and the delete.
+      await tx.$queryRaw`SELECT id FROM "TeacherSalary" WHERE id = ${id} FOR UPDATE`;
+      const salary = await tx.teacherSalary.findUnique({ where: { id } });
+      if (!salary) throw new HttpError(404, 'Salary record not found');
+      if (salary.status === 'Paid') {
+        throw new HttpError(409, 'Paid salary records cannot be deleted.');
+      }
+      const ledger = await tx.ledgerEntry.findFirst({
+        where: { type: 'expense', referenceInvoice: id },
+        select: { id: true },
+      });
+      if (ledger) {
+        throw new HttpError(409, 'This salary has ledger entries and cannot be deleted.');
+      }
+      await tx.teacherSalary.delete({ where: { id } });
+      await logAudit(tx, {
+        action: 'salary.delete',
+        entity: 'TeacherSalary',
+        entityId: id,
+        actor: (req as any).user?.email ?? (req as any).user?.name,
+        reason: 'Unpaid salary record deleted',
+      });
+    });
     res.status(204).send();
   } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
     if (error.code === 'P2025') {
       return res.status(404).json({ error: 'Salary record not found' });
     }
@@ -6342,39 +6559,107 @@ app.get('/expenses', authMiddleware, authMiddleware, checkRole(['Admin']), async
 
 app.post('/expenses', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const schema = z.object({
-    category: z.string(),
+    category: z.string().min(1),
     amount: z.number().positive(),
-    date: z.string().transform((d) => new Date(d)),
+    date: z.string().transform((d) => new Date(d)).refine((d) => !Number.isNaN(d.getTime()), 'Invalid date'),
     notes: z.string().optional()
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const category = parsed.data.category;
+  const amount = money(parsed.data.amount);
+  const when = parsed.data.date;
+  const notesText = parsed.data.notes?.trim() || null;
+  const rawIdempotencyKey = req.headers['idempotency-key'];
+  const headerKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+  if (headerKey.length > 200) {
+    return res.status(400).json({ error: 'Idempotency-Key must be at most 200 characters.' });
+  }
 
-  const result = await prisma.$transaction(async (tx) => {
-    const expense = await tx.schoolExpense.create({ data: parsed.data });
-    await tx.ledgerEntry.create({
-      data: {
-        type: 'expense',
-        // Store the category verbatim so it matches FinanceCategory names and
-        // keeps the expense list and the ledger reports grouped identically.
-        category: expense.category || '',
-        amount: expense.amount,
-        referenceInvoice: expense.id,
-        date: expense.date,
-        createdAt: expense.date
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const lockKey = headerKey
+        ? `ledger-idem:${headerKey}`
+        : `expense-nat:${category}|${amount.toFixed(2)}|${when.toISOString()}|${notesText ?? ''}`;
+      await tx.$queryRaw<Array<{ locked: string }>>`
+        SELECT pg_advisory_xact_lock(hashtext(${lockKey}))::text AS locked
+      `;
+
+      if (headerKey) {
+        const existingEntry = await tx.ledgerEntry.findUnique({ where: { idempotencyKey: headerKey } });
+        if (existingEntry) {
+          const same =
+            existingEntry.type === 'expense' &&
+            existingEntry.isManual &&
+            existingEntry.category === category &&
+            money(existingEntry.amount).equals(amount) &&
+            existingEntry.date.getTime() === when.getTime() &&
+            (existingEntry.notes ?? '') === (notesText ?? '');
+          if (!same) throw new HttpError(409, 'Idempotency-Key was already used for a different entry.');
+          const existingExpense = existingEntry.referenceInvoice
+            ? await tx.schoolExpense.findUnique({ where: { id: existingEntry.referenceInvoice } })
+            : null;
+          if (existingExpense) return { expense: existingExpense, created: false };
+        }
+      } else {
+        // Identical manual expense resubmitted within 10 minutes is treated as a retry.
+        const duplicate = await tx.schoolExpense.findFirst({
+          where: {
+            category,
+            amount,
+            date: when,
+            notes: notesText,
+            createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) },
+          },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (duplicate) return { expense: duplicate, created: false };
       }
+
+      const expense = await tx.schoolExpense.create({
+        data: { category, amount, date: when, notes: notesText },
+      });
+      await tx.ledgerEntry.create({
+        data: {
+          type: 'expense',
+          // Store the category verbatim so it matches FinanceCategory names and
+          // keeps the expense list and the ledger reports grouped identically.
+          category: expense.category || '',
+          amount: expense.amount,
+          referenceInvoice: expense.id,
+          date: expense.date,
+          createdAt: expense.date,
+          notes: notesText,
+          isManual: true,
+          idempotencyKey: headerKey || null,
+        }
+      });
+      await logAudit(tx, {
+        action: 'expense.create',
+        entity: 'SchoolExpense',
+        entityId: expense.id,
+        actor: (req as any).user?.email ?? (req as any).user?.name,
+        reason: `Expense ${expense.category} of ${expense.amount}`,
+        meta: { category: expense.category, amount: Number(expense.amount) },
+      });
+      return { expense, created: true };
     });
-    await logAudit(tx, {
-      action: 'expense.create',
-      entity: 'SchoolExpense',
-      entityId: expense.id,
-      actor: (req as any).user?.email ?? (req as any).user?.name,
-      reason: `Expense ${expense.category} of ${expense.amount}`,
-      meta: { category: expense.category, amount: Number(expense.amount) },
+    res.status(result.created ? 201 : 200).json(result.expense);
+  } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    if (error?.code === 'P2002') {
+      return res.status(409).json({ error: 'Idempotency-Key was already used for a different entry.' });
+    }
+    console.error('Create expense error:', error);
+    res.status(500).json({
+      error: 'Failed to create expense',
+      ...(process.env.NODE_ENV === 'production'
+        ? {}
+        : { details: error instanceof Error ? error.message : String(error) }),
     });
-    return expense;
-  });
-  res.status(201).json(result);
+  }
 });
 
 app.put('/expenses/:id', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
@@ -6437,7 +6722,7 @@ app.delete('/expenses/:id', authMiddleware, authMiddleware, checkRole(['Admin'])
 // Classes
 app.get('/classes', authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
   const classes = await prisma.schoolClass.findMany({
-    orderBy: [{ name: 'asc' }, { section: 'asc' }],
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
     include: { teacher: { select: { id: true, name: true } } }
   });
   const counts = await Promise.all(
@@ -6449,6 +6734,36 @@ app.get('/classes', authMiddleware, checkRole(['Admin']), async (_req: Request, 
     })
   );
   res.json(counts);
+});
+
+app.post('/classes/reorder', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  const schema = z.object({
+    classNames: z.array(z.string().trim().min(1)).min(1),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  const { classNames } = parsed.data;
+  if (new Set(classNames).size !== classNames.length) {
+    return res.status(400).json({ error: 'Class names must be unique.' });
+  }
+
+  const existingNames = Array.from(new Set(
+    (await prisma.schoolClass.findMany({ select: { name: true } })).map((schoolClass) => schoolClass.name),
+  ));
+  if (
+    existingNames.length !== classNames.length ||
+    existingNames.some((name) => !classNames.includes(name))
+  ) {
+    return res.status(409).json({ error: 'Class list changed. Reload the page and reorder again.' });
+  }
+
+  await prisma.$transaction(
+    classNames.map((name, sortOrder) =>
+      prisma.schoolClass.updateMany({ where: { name }, data: { sortOrder } }),
+    ),
+  );
+  res.json({ classNames });
 });
 
 /**
@@ -6518,12 +6833,29 @@ app.get('/classes/:id/detail', authMiddleware, checkRole(['Admin']), async (req:
           select: { written: true, mcq: true, practical: true, totalMarks: true, studentId: true },
         }),
         prisma.invoice.findMany({
-          where: { student: where },
+          // Voided invoices are retained for audit but owe nothing, so they
+          // must not inflate a class's expected/outstanding totals.
+          where: {
+            student: where,
+            NOT: { status: { equals: 'voided', mode: 'insensitive' } },
+          },
           select: { id: true, studentId: true, totalAmount: true, paidAmount: true, status: true, dueDate: true },
         }),
         prisma.payment.findMany({
-          where: { status: 'active', invoice: { student: where } },
-          select: { amount: true, date: true, invoice: { select: { studentId: true } } },
+          where: {
+            status: 'active',
+            invoice: {
+              student: where,
+              NOT: { status: { equals: 'voided', mode: 'insensitive' } },
+            },
+          },
+          select: {
+            amount: true,
+            creditAmount: true,
+            method: true,
+            date: true,
+            invoice: { select: { studentId: true } },
+          },
         }),
         prisma.feeStructure.findMany({
           where: { classId: id, isActive: true, frequency: 'monthly' },
@@ -6593,12 +6925,19 @@ app.get('/classes/:id/detail', authMiddleware, checkRole(['Admin']), async (req:
     const paidByStudent = new Map<string, number>();
     for (const p of payments) {
       const sid = p.invoice?.studentId;
-      if (sid) paidByStudent.set(sid, (paidByStudent.get(sid) ?? 0) + Number(p.amount ?? 0));
+      if (!sid) continue;
+      // Applied-to-invoice portion only: overpayment credit is counted when it
+      // is later applied (as an advance_credit payment).
+      const applied =
+        p.method === 'advance_credit'
+          ? Number(p.amount ?? 0)
+          : Number(p.amount ?? 0) - Number(p.creditAmount ?? 0);
+      paidByStudent.set(sid, (paidByStudent.get(sid) ?? 0) + applied);
     }
-    const sum = (rows: typeof invoices, field: 'totalAmount' | 'paidAmount') =>
-      rows.reduce((acc, r) => acc + Number(r[field] ?? 0), 0);
-    const feesCollected = sum(invoices, 'paidAmount');
-    const feesExpected = sum(invoices, 'totalAmount');
+    const feesExpected = invoices.reduce((acc, r) => acc + Number(r.totalAmount ?? 0), 0);
+    // Applied payments on non-voided invoices (excludes overpayment credit and
+    // any stale denormalised paidAmount).
+    const feesCollected = Array.from(paidByStudent.values()).reduce((acc, v) => acc + v, 0);
 
     const roster = students.map((s) => {
       const att = perStudent.get(s.id);
@@ -6659,7 +6998,12 @@ app.get('/classes/:id/detail', authMiddleware, checkRole(['Admin']), async (req:
         feesExpected,
         feesOutstanding: Math.max(0, feesExpected - feesCollected),
         collectedThisMonth: payments
-          .filter((p) => p.date && monthKey(new Date(p.date)) === currentMonth)
+          .filter(
+            (p) =>
+              p.date &&
+              p.method !== 'advance_credit' &&
+              monthKey(new Date(p.date)) === currentMonth,
+          )
           .reduce((a, p) => a + Number(p.amount ?? 0), 0),
       },
       monthlyAttendance,
@@ -6696,7 +7040,16 @@ app.post('/classes', authMiddleware, checkRole(['Admin']), async (req: Request, 
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-  const cls = await prisma.schoolClass.create({ data: parsed.data });
+  const [existingClass, maxOrder] = await Promise.all([
+    prisma.schoolClass.findFirst({
+      where: { name: parsed.data.name },
+      select: { sortOrder: true },
+      orderBy: { sortOrder: 'asc' },
+    }),
+    prisma.schoolClass.aggregate({ _max: { sortOrder: true } }),
+  ]);
+  const sortOrder = existingClass?.sortOrder ?? ((maxOrder._max.sortOrder ?? -1) + 1);
+  const cls = await prisma.schoolClass.create({ data: { ...parsed.data, sortOrder } });
   const students = await prisma.student.count({
     where: { class: cls.name, section: cls.section, status: ACTIVE_STUDENT_STATUS },
   });
@@ -6895,6 +7248,16 @@ app.get('/attendance', authMiddleware, authMiddleware, checkRole(['Admin', 'Teac
   // Inactive/graduated/withdrawn students are not on roll, so they must never
   // appear on the register - otherwise they silently deflate attendance %.
   // Omitting class/section (or passing "all") returns the whole school.
+  const orderedClasses = await prisma.schoolClass.findMany({
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
+    select: { name: true },
+  });
+  const classPosition = new Map<string, number>();
+  for (const schoolClass of orderedClasses) {
+    if (!classPosition.has(schoolClass.name)) {
+      classPosition.set(schoolClass.name, classPosition.size);
+    }
+  }
   const students = await prisma.student.findMany({
     where: {
       status: ACTIVE_STUDENT_STATUS,
@@ -6904,6 +7267,13 @@ app.get('/attendance', authMiddleware, authMiddleware, checkRole(['Admin', 'Teac
     orderBy: [{ class: 'asc' }, { section: 'asc' }, { roll: 'asc' }],
     select: { id: true, name: true, roll: true, class: true, section: true },
   });
+  students.sort((a, b) =>
+    (classPosition.get(a.class) ?? Number.MAX_SAFE_INTEGER) -
+      (classPosition.get(b.class) ?? Number.MAX_SAFE_INTEGER) ||
+    a.class.localeCompare(b.class, undefined, { numeric: true }) ||
+    a.section.localeCompare(b.section, undefined, { numeric: true }) ||
+    a.roll - b.roll,
+  );
   const records = await prisma.attendance.findMany({
     where: { studentId: { in: students.map((s) => s.id) }, date: day },
   });
@@ -6931,7 +7301,9 @@ app.get('/tuition/structures', authMiddleware, authMiddleware, checkRole(['Admin
 
 // Class -> assigned monthly tuition view (used by the fee assignment menu)
 app.get('/tuition/class-fees', authMiddleware, authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
-  const classes = await prisma.schoolClass.findMany({ orderBy: [{ name: 'asc' }, { section: 'asc' }] });
+  const classes = await prisma.schoolClass.findMany({
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
+  });
   const structures = await prisma.feeStructure.findMany({
     where: { isActive: true },
     include: { class: true },
@@ -7462,7 +7834,8 @@ app.post('/store/purchases', authMiddleware, authMiddleware, checkRole(['Admin']
         type: 'expense',
         category: 'store_purchase',
         amount: totalCost,
-        referenceInvoice: purchase.id
+        referenceInvoice: purchase.id,
+        date: purchase.purchaseDate,
       }
     });
     return purchase;
@@ -7487,42 +7860,154 @@ app.post('/store/sales', authMiddleware, authMiddleware, checkRole(['Admin']), a
       price: z.number().nonnegative(),
     })).min(1),
     saleDate: z.string().optional(),
-    paymentStatus: z.string().optional()
+    paymentStatus: z.preprocess(
+      (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
+      z.enum(['paid', 'unpaid']).optional().default('paid'),
+    ),
+    amountPaid: z.number().nonnegative().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-  const { studentId, items, saleDate, paymentStatus } = parsed.data;
+  const { studentId, items, saleDate, paymentStatus, amountPaid: requestedAmountPaid } = parsed.data;
+  const saleDateDate = saleDate ? new Date(saleDate) : new Date();
+  if (Number.isNaN(saleDateDate.getTime())) {
+    return res.status(400).json({ error: 'saleDate must be a valid date.' });
+  }
   const totalAmount = items.reduce((s, it) => roundMoney(money(it.quantity * it.price).plus(s)), money(0));
+  const amountPaid = roundMoney(
+    requestedAmountPaid ?? (paymentStatus === 'unpaid' ? 0 : totalAmount),
+  );
+  if (amountPaid.gt(totalAmount)) {
+    return res.status(400).json({ error: 'amountPaid cannot exceed the sale total.' });
+  }
+  const status = amountPaid.isZero() ? 'unpaid' : amountPaid.gte(totalAmount) ? 'paid' : 'partial';
 
-  const result = await prisma.$transaction(async (tx) => {
-    // Ensure stock doesn't go negative
-    for (const it of items) {
-      const product = await tx.product.findUnique({ where: { id: it.productId } });
-      if (!product || product.currentStock < it.quantity) {
-        throw new HttpError(400, `Insufficient stock for product ${it.productId}. Available: ${product?.currentStock || 0}, Requested: ${it.quantity}`);
-      }
-    }
-
-    const sale = await tx.sale.create({
-      data: {
-        studentId: studentId ?? null,
-        totalAmount,
-        paymentStatus: paymentStatus ?? 'paid',
-        saleDate: saleDate ? new Date(saleDate) : undefined,
-        items: { create: items.map(i => ({ productId: i.productId, quantity: i.quantity, price: i.price })) }
-      },
-      include: { items: true }
-    });
-    for (const it of items) {
-      await tx.product.update({
-        where: { id: it.productId },
-        data: { currentStock: { decrement: it.quantity } }
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const productIds = Array.from(new Set(items.map((i) => i.productId)));
+      const products = await tx.product.findMany({
+        where: { id: { in: productIds } },
+        select: { id: true, purchasePrice: true },
       });
+      const productMap = new Map(products.map((p) => [p.id, p]));
+
+      // Atomic conditional decrement: stock can only be taken if enough remains
+      // at the moment of the update, so simultaneous sales cannot push it below 0.
+      for (const it of items) {
+        const updated = await tx.product.updateMany({
+          where: { id: it.productId, currentStock: { gte: it.quantity } },
+          data: { currentStock: { decrement: it.quantity } },
+        });
+        if (updated.count === 0) {
+          const product = await tx.product.findUnique({
+            where: { id: it.productId },
+            select: { currentStock: true },
+          });
+          throw new HttpError(
+            400,
+            `Insufficient stock for product ${it.productId}. Available: ${product?.currentStock ?? 0}, Requested: ${it.quantity}`,
+          );
+        }
+      }
+
+      const sale = await tx.sale.create({
+        data: {
+          studentId: studentId ?? null,
+          totalAmount,
+          amountPaid,
+          paymentStatus: status,
+          saleDate: saleDateDate,
+          items: {
+            create: items.map((i) => ({
+              productId: i.productId,
+              quantity: i.quantity,
+              price: i.price,
+              // Snapshot the cost now; Product.purchasePrice edits later must
+              // not rewrite this sale's profit.
+              purchaseCost: productMap.get(i.productId)?.purchasePrice ?? money(0),
+            })),
+          },
+        },
+        include: { items: true },
+      });
+      // Recognize only the amount collected at checkout; later collections
+      // add their own ledger entries.
+      if (amountPaid.gt(0)) {
+        await tx.ledgerEntry.create({
+          data: {
+            type: 'income',
+            category: 'store_sale',
+            amount: amountPaid,
+            referenceInvoice: sale.id,
+            date: saleDateDate,
+          },
+        });
+      }
+      return sale;
+    });
+    res.status(201).json(result);
+  } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
     }
-    await tx.ledgerEntry.create({ data: { type: 'income', category: 'store_sale', amount: totalAmount, referenceInvoice: sale.id } });
-    return sale;
-  });
-  res.status(201).json(result);
+    console.error('Create sale error:', error);
+    res.status(500).json({ error: 'Failed to create sale' });
+  }
+});
+
+// Collect a payment against a store sale and recognize that amount in the ledger.
+app.post('/store/sales/:id/pay', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const bodySchema = z.object({ amount: z.number().positive().optional() });
+  const parsedBody = bodySchema.safeParse(req.body ?? {});
+  if (!parsedBody.success) return res.status(400).json({ error: parsedBody.error.flatten() });
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM "Sale" WHERE id = ${id} FOR UPDATE
+      `;
+      if (locked.length === 0) throw new HttpError(404, 'Sale not found');
+      const sale = await tx.sale.findUnique({ where: { id } });
+      if (!sale) throw new HttpError(404, 'Sale not found');
+
+      const remainingDue = roundMoney(sale.totalAmount.minus(sale.amountPaid));
+      if (remainingDue.lte(0)) {
+        return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: { items: true } });
+      }
+
+      const amount = roundMoney(parsedBody.data.amount ?? remainingDue);
+      if (amount.lte(0)) {
+        throw new HttpError(400, 'Payment amount must be greater than zero.');
+      }
+      if (amount.gt(remainingDue)) {
+        throw new HttpError(400, 'Payment cannot exceed the remaining due.');
+      }
+      const amountPaid = roundMoney(sale.amountPaid.plus(amount));
+      const paymentStatus = amountPaid.gte(sale.totalAmount) ? 'paid' : 'partial';
+
+      await tx.sale.update({
+        where: { id: sale.id },
+        data: { amountPaid, paymentStatus },
+      });
+      await tx.ledgerEntry.create({
+        data: {
+          type: 'income',
+          category: 'store_sale',
+          amount,
+          referenceInvoice: sale.id,
+          date: sale.saleDate,
+        },
+      });
+      return tx.sale.findUniqueOrThrow({ where: { id: sale.id }, include: { items: true } });
+    });
+    res.json(result);
+  } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    console.error('Pay sale error:', error);
+    res.status(500).json({ error: 'Failed to pay sale' });
+  }
 });
 
 app.get('/store/inventory', authMiddleware, authMiddleware, checkRole(['Admin']), async (_req: Request, res: Response) => {
@@ -7549,7 +8034,12 @@ app.get('/store/reports/profit', authMiddleware, authMiddleware, checkRole(['Adm
   for (const s of sales) {
     for (const it of s.items) {
       const revenue = Number(it.price) * Number(it.quantity);
-      const cost = Number(purchasePriceMap.get(it.productId) ?? 0) * Number(it.quantity);
+      // Use the cost captured on the sale line; fall back to current product
+      // price only for legacy rows that were never snapshotted.
+      const costPrice = it.purchaseCost != null
+        ? Number(it.purchaseCost)
+        : Number(purchasePriceMap.get(it.productId) ?? 0);
+      const cost = costPrice * Number(it.quantity);
       const profit = revenue - cost;
       rows.push({ productId: it.productId, quantity: it.quantity, revenue, profit });
     }
@@ -7869,8 +8359,12 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
       guardianAddress: z.string().optional(),
       address: z.string().optional(), // legacy address field
     }),
-    packageId: z.string()
-  });
+    packageId: z.string().min(1).optional(),
+    admissionFeeAssignmentId: z.string().min(1).optional(),
+  }).refine(
+    ({ packageId, admissionFeeAssignmentId }) => Boolean(packageId) !== Boolean(admissionFeeAssignmentId),
+    { message: 'Provide either packageId or admissionFeeAssignmentId.', path: ['packageId'] },
+  );
 
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -7879,10 +8373,14 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
   }
 
   const rawIdempotencyKey = req.headers['idempotency-key'];
-  const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
-  if (!idempotencyKey || idempotencyKey.length > 200) {
-    return res.status(400).json({ error: 'A valid Idempotency-Key header (1-200 characters) is required.' });
+  const headerIdempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+  if (headerIdempotencyKey.length > 200) {
+    return res.status(400).json({ error: 'Idempotency-Key must be at most 200 characters.' });
   }
+  // Retries are still deduplicated without the header: a real key replays the
+  // original request, and the duplicate-student check below blocks a new key
+  // for the same person. Do not reject admissions from clients that omit it.
+  const idempotencyKey = headerIdempotencyKey || `auto:${crypto.randomUUID()}`;
   const requestHash = hashAdmissionRequest(parsed.data);
   const priorRequest = await prisma.admissionRequest.findUnique({
     where: { idempotencyKey },
@@ -7895,23 +8393,66 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
     return res.json(await loadAdmissionResult(prisma, priorRequest));
   }
 
-  const { student, guardian, packageId } = parsed.data;
+  const { student, guardian, packageId, admissionFeeAssignmentId } = parsed.data;
 
-  // Get package details
-  const pkg = await prisma.admissionPackage.findUnique({
-    where: { id: packageId },
-    include: { feeItems: true, class: true }
-  });
-
-  if (!pkg) {
-    console.error('Package not found:', packageId);
-    return res.status(404).json({ error: 'Admission package not found', packageId });
+  type AdmissionBillingOption = {
+    id: string | null;
+    name: string;
+    session: string;
+    feeItems: Array<{ name: string; amount: Prisma.Decimal }>;
+    class: { id: string; name: string; section: string };
+  };
+  let pkg: AdmissionBillingOption;
+  if (packageId) {
+    const legacyPackage = await prisma.admissionPackage.findUnique({
+      where: { id: packageId },
+      include: { feeItems: true, class: true },
+    });
+    if (!legacyPackage) {
+      return res.status(404).json({ error: 'Admission package not found', packageId });
+    }
+    pkg = {
+      id: legacyPackage.id,
+      name: legacyPackage.name,
+      session: legacyPackage.session,
+      class: legacyPackage.class,
+      feeItems: legacyPackage.feeItems.map((item) => ({
+        name: item.name,
+        amount: money(item.amount),
+      })),
+    };
+  } else {
+    if (!admissionFeeAssignmentId) {
+      return res.status(400).json({ error: 'An admission fee assignment is required.' });
+    }
+    const assignment = await prisma.feeAssignment.findUnique({
+      where: { id: admissionFeeAssignmentId },
+      include: { category: true, class: true },
+    });
+    if (!assignment || !assignment.isActive || !assignment.category.isActive ||
+      (assignment.category.code.toUpperCase() !== 'ADMISSION' &&
+        assignment.category.name.trim().toLowerCase() !== 'admission fee')) {
+      return res.status(404).json({ error: 'Active Admission Fee assignment not found.' });
+    }
+    pkg = {
+      id: null,
+      name: assignment.category.name,
+      session: student.academicYear?.trim() ?? '',
+      class: assignment.class,
+      feeItems: [{
+        name: assignment.category.name,
+        amount: money(assignment.amount),
+      }],
+    };
+  }
+  if (pkg.class.id !== student.classId || (student.section && pkg.class.section !== student.section)) {
+    return res.status(400).json({ error: 'Admission fee option does not match the selected class and section.' });
   }
   if (pkg.feeItems.some((item) => item.amount.lt(0))) {
     return res.status(400).json({ error: 'Admission package fee amounts cannot be negative.' });
   }
   const rawStudentAcademicYear = student.academicYear?.trim() || pkg.session?.trim() || '';
-  const studentAcademicYear = rawStudentAcademicYear
+  let studentAcademicYear = rawStudentAcademicYear
     ? normalizeAcademicYear(rawStudentAcademicYear)
     : '';
   if (rawStudentAcademicYear && !studentAcademicYear) {
@@ -7927,6 +8468,13 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
       return res.status(400).json({ error: 'admissionDate must be a valid date.' });
     }
     admissionDate = parsedAdmissionDate;
+  }
+
+  // Never store an empty academic year: promotion/retention eligibility depends
+  // on it, and an empty value would silently skip the year validation. Derive it
+  // from the admission date and the school's configured session start month.
+  if (!studentAcademicYear) {
+    studentAcademicYear = academicYearForDate(admissionDate, await getAcademicYearStartMonth(prisma));
   }
 
   // Start Transaction
@@ -7946,6 +8494,33 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
       // 1. Create Student
       const className = pkg.class.name;
       const resolvedSection = student.section || pkg.class.section;
+
+      // Reject a resubmitted admission even when the client sends a fresh
+      // Idempotency-Key. Match on the same name plus date of birth and/or the
+      // guardian phone (the identifying fields captured by the admission form).
+      const normalizedStudentName = student.name.trim();
+      const duplicateClauses: Prisma.StudentWhereInput[] = [];
+      if (student.dob) {
+        const parsedDob = new Date(student.dob);
+        if (!Number.isNaN(parsedDob.getTime())) duplicateClauses.push({ dob: parsedDob });
+      }
+      const normalizedGuardianPhone = guardian.guardianPhone?.trim();
+      if (normalizedGuardianPhone) duplicateClauses.push({ guardianPhone: normalizedGuardianPhone });
+      if (normalizedStudentName && duplicateClauses.length > 0) {
+        const duplicateStudent = await tx.student.findFirst({
+          where: {
+            name: { equals: normalizedStudentName, mode: 'insensitive' },
+            OR: duplicateClauses,
+          },
+          select: { id: true, name: true, admissionNo: true, class: true, section: true, status: true },
+        });
+        if (duplicateStudent) {
+          throw new HttpError(
+            409,
+            `A student with the same name and ${student.dob ? 'date of birth' : 'guardian phone'} already exists (${duplicateStudent.admissionNo}).`,
+          );
+        }
+      }
 
       // Resolve admission number: manual (max 5 digits) or auto-generated sequential (max 5 digits)
       let admissionNo: string;
@@ -8089,9 +8664,11 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
             assignmentAmount: totalAmount,
             amountSource: 'default',
             oneTimeKey: `${newStudent.id}:${admissionCategory.id}`,
-            source: 'package',
+            source: admissionFeeAssignmentId ? 'admission' : 'package',
             status: fullyCovered ? 'waived' : 'due',
-           notes: `Admission fee for package: ${pkg.name}`
+           notes: admissionFeeAssignmentId
+             ? `Admission fee from class fee setup: ${pkg.name}`
+             : `Admission fee for package: ${pkg.name}`
          }
        });
 
@@ -8108,12 +8685,13 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
        });
 
         // 4. Create Invoice (for backward compatibility)
-        const admissionAcademicYear = academicYearForDate(admissionDate, await getAcademicYearStartMonth(prisma));
+        const admissionAcademicYear = academicYearForDate(admissionDate, await getAcademicYearStartMonth(tx));
         const { invoiceNo } = await nextInvoiceNumber(tx, admissionAcademicYear);
         const invoice = await tx.invoice.create({
           data: {
             studentId: newStudent.id,
             type: 'admission',
+            packageId: pkg.id,
             totalAmount,
             status: fullyCovered ? 'paid' : 'unpaid',
             billingMonth: `${admissionPeriodYear}-ADM`,
@@ -8136,7 +8714,9 @@ app.post('/students/admission', authMiddleware, authMiddleware, checkRole(['Admi
           entity: 'Student',
           entityId: newStudent.id,
           actor: (req as any).user?.email ?? (req as any).user?.name,
-          reason: `Admission created with package ${pkg.name}`,
+          reason: admissionFeeAssignmentId
+            ? `Admission created with class fee assignment ${pkg.name}`
+            : `Admission created with package ${pkg.name}`,
           meta: {
             invoiceId: invoice.id,
             invoiceNo,
@@ -8249,133 +8829,15 @@ app.post('/payments', authMiddleware, authMiddleware, checkRole(['Admin']), asyn
 
   try {
     const result = await prisma.$transaction(async (tx) => {
-      if (idempotencyKey) {
-        const existing = await tx.payment.findUnique({ where: { idempotencyKey } });
-        if (existing) {
-          // Same key = retry of the same request. Reusing it for another invoice
-          // or amount is a client bug and must not silently return the old receipt.
-          if (!idempotencyMatches(existing)) throw new HttpError(409, idempotencyConflictMessage);
-          return existing;
-        }
-      }
-
-      await lockInvoice(tx, invoiceId);
-      if (idempotencyKey) {
-        // Re-check under the invoice lock: a concurrent duplicate request that
-        // started before the first one committed would otherwise see the new
-        // payment in the balance sum below and fail with "exceeds balance"
-        // instead of returning the receipt it already created.
-        const existingAfterLock = await tx.payment.findUnique({ where: { idempotencyKey } });
-        if (existingAfterLock) {
-          if (!idempotencyMatches(existingAfterLock)) {
-            throw new HttpError(409, idempotencyConflictMessage);
-          }
-          return existingAfterLock;
-        }
-      }
-      const invoice = await tx.invoice.findUnique({
-        where: { id: invoiceId },
-        select: {
-          id: true,
-          studentId: true,
-          totalAmount: true,
-          paidAmount: true,
-          status: true,
-          type: true,
-          academicYear: true,
-          migrationFeeRecordId: true,
-          // Joined in rather than fetched separately so the ledger entry below can be
-          // attributed without another round trip inside the transaction.
-          migrationFeeRecord: {
-            select: {
-              id: true,
-              categoryId: true,
-              billingPeriod: true,
-              category: { select: { code: true } },
-            },
-          },
-        },
-      });
-      if (!invoice) throw new HttpError(404, 'Invoice not found');
-      if (String(invoice.status ?? '').toLowerCase() === 'voided') {
-        throw new HttpError(409, 'This invoice is voided and cannot accept payments.');
-      }
-
-      // Sum active payments under the invoice lock rather than trusting the
-      // denormalised paidAmount, which can lag behind concurrent writes.
-      const paidRows = await tx.$queryRaw<Array<{ total: string | number }>>(
-        Prisma.sql`SELECT COALESCE(SUM(amount), 0) AS total FROM "Payment" WHERE "invoiceId" = ${invoiceId} AND (status IS NULL OR status = 'active')`,
-      );
-      const activePaid = money(paidRows[0]?.total ?? 0);
-      const remaining = money(invoice.totalAmount).minus(activePaid);
-      if (amount.gt(remaining)) {
-        throw new HttpError(
-          400,
-          `Payment exceeds remaining balance (can pay at most ${round2(Math.max(0, remaining.toNumber()))}).`,
-        );
-      }
-
-      const academicYear = invoice.academicYear ?? academicYearForDate(new Date(), await getAcademicYearStartMonth(tx));
-      const { paymentNo } = await nextPaymentNumber(tx, academicYear);
-
-      const payment = await tx.payment.create({
-        data: {
-          invoiceId,
-          amount,
-          method: methodNormalized,
-          transactionRef,
-          receivedBy: actor,
-          paymentNo,
-          idempotencyKey: idempotencyKey || null,
-          date: paymentDate,
-          // Link back to the category fee record so its status can be derived.
-          feeRecordId: invoice.migrationFeeRecordId ?? null,
-        },
-      });
-
-await recalcInvoiceTx(tx, invoiceId);
-
-       // Keep any linked FeeRecord status in step with real payments
-       // (partial vs paid vs waived) rather than assuming a full settlement.
-       if (invoice.migrationFeeRecordId) {
-         await refreshRecordStatus(tx, invoice.migrationFeeRecordId);
-       }
-
-       const isAdmissionCharge =
-         invoice.type === 'admission' ||
-         invoice.type === 'package_fee' ||
-         invoice.migrationFeeRecord?.category.code.toUpperCase() === 'ADMISSION';
-       if (isAdmissionCharge) await syncAdmissionPaymentState(tx, invoice.studentId);
-
-// A bridged invoice is a category fee, so tag the income row the same way the
-        // admission flow does â€” otherwise category fee reports cannot attribute it.
-        const bridgedRecord = invoice.migrationFeeRecord ?? null;
-
-        await tx.ledgerEntry.create({
-          data: {
-            type: 'income',
-            category: isAdmissionCharge ? 'admission_fee' : 'fee_collection',
-            amount,
-            referenceInvoice: invoiceId,
-            paymentId: payment.id,
-            studentId: invoice.studentId,
-            feeRecordId: bridgedRecord?.id ?? null,
-            feeCategoryId: bridgedRecord?.categoryId ?? null,
-            billingPeriod: bridgedRecord?.billingPeriod ?? null,
-            date: paymentDate,
-          },
-        });
-
-      await logAudit(tx, {
-        action: 'payment.create',
-        entity: 'Payment',
-        entityId: paymentNo ?? payment.id,
+      return recordPaymentTx(tx, {
+        invoiceId,
+        amount,
+        method: methodNormalized,
+        transactionRef,
+        date: paymentDate,
         actor,
-        reason: `Payment of ${amount.toNumber()} on invoice ${invoiceId}`,
-        meta: { invoiceId, amount: amount.toNumber(), method: methodNormalized },
+        idempotencyKey: idempotencyKey || null,
       });
-
-      return payment;
     }, PAYMENT_TX_OPTIONS);
 
     res.json(result);
@@ -8432,6 +8894,28 @@ const reversePayment = async (
       throw new HttpError(400, `Payment already ${payment.status === 'refunded' ? 'refunded' : 'voided'}`);
     }
 
+    const isCreditApplication = payment.method === 'advance_credit';
+    const creditPortion = money(payment.creditAmount ?? 0);
+    let creditClawbackStudentId: string | null = null;
+    if (!isCreditApplication && creditPortion.gt(0)) {
+      const creditStudent = await tx.invoice.findUnique({
+        where: { id: payment.invoiceId },
+        select: { studentId: true },
+      });
+      if (!creditStudent) throw new HttpError(404, 'Invoice not found');
+      const creditRows = await tx.$queryRaw<Array<{ balance: Prisma.Decimal | string | number }>>(
+        Prisma.sql`SELECT balance FROM "StudentCredit" WHERE "studentId" = ${creditStudent.studentId} FOR UPDATE`,
+      );
+      const currentCredit = money(creditRows[0]?.balance ?? 0);
+      if (currentCredit.lt(creditPortion)) {
+        throw new HttpError(
+          409,
+          'Cannot reverse this payment because part of its overpayment credit has already been used.',
+        );
+      }
+      creditClawbackStudentId = creditStudent.studentId;
+    }
+
     const reversedAt = new Date();
     const updatedPayment = await tx.payment.update({
       where: { id: payment.id },
@@ -8473,38 +8957,56 @@ const reversePayment = async (
       }),
     ]);
 
-    if (opts.mode === 'void') {
-      const reversed = await tx.ledgerEntry.updateMany({
-        where: { type: 'income', paymentId: payment.id, reversedAt: null },
-        data: { reversedAt },
-      });
-      if (reversed.count === 0) {
-        console.warn(
-          `[reversePayment] payment ${payment.id} (${payment.paymentNo ?? 'no paymentNo'}) ` +
-            'voided but no income ledger row was found to reverse',
-        );
+    if (isCreditApplication) {
+      // Reversing an applied-credit payment only returns the amount to the
+      // student's credit balance; no cash moved and no ledger row exists.
+      if (invoice) {
+        await tx.studentCredit.upsert({
+          where: { studentId: invoice.studentId },
+          update: { balance: { increment: payment.amount } },
+          create: { studentId: invoice.studentId, balance: payment.amount },
+        });
       }
     } else {
-      if (!originalIncome) {
-        console.warn(
-          `[reversePayment] payment ${payment.id} (${payment.paymentNo ?? 'no paymentNo'}) ` +
-            'refunded but no original income ledger row was found',
-        );
+      if (opts.mode === 'void') {
+        const reversed = await tx.ledgerEntry.updateMany({
+          where: { type: 'income', paymentId: payment.id, reversedAt: null },
+          data: { reversedAt },
+        });
+        if (reversed.count === 0) {
+          console.warn(
+            `[reversePayment] payment ${payment.id} (${payment.paymentNo ?? 'no paymentNo'}) ` +
+              'voided but no income ledger row was found to reverse',
+          );
+        }
+      } else {
+        if (!originalIncome) {
+          console.warn(
+            `[reversePayment] payment ${payment.id} (${payment.paymentNo ?? 'no paymentNo'}) ` +
+              'refunded but no original income ledger row was found',
+          );
+        }
+        await tx.ledgerEntry.create({
+          data: {
+            type: 'expense',
+            category: 'payment_refund',
+            amount: payment.amount,
+            referenceInvoice: payment.invoiceId,
+            paymentId: payment.id,
+            studentId: invoice?.studentId ?? null,
+            feeRecordId: originalIncome?.feeRecordId ?? payment.feeRecordId,
+            feeCategoryId: originalIncome?.feeCategoryId ?? null,
+            billingPeriod: originalIncome?.billingPeriod ?? null,
+            date: reversedAt,
+          },
+        });
       }
-      await tx.ledgerEntry.create({
-        data: {
-          type: 'expense',
-          category: 'payment_refund',
-          amount: payment.amount,
-          referenceInvoice: payment.invoiceId,
-          paymentId: payment.id,
-          studentId: invoice?.studentId ?? null,
-          feeRecordId: originalIncome?.feeRecordId ?? payment.feeRecordId,
-          feeCategoryId: originalIncome?.feeCategoryId ?? null,
-          billingPeriod: originalIncome?.billingPeriod ?? null,
-          date: reversedAt,
-        },
-      });
+      if (creditClawbackStudentId && creditPortion.gt(0)) {
+        await tx.studentCredit.update({
+          where: { studentId: creditClawbackStudentId },
+          data: { balance: { decrement: creditPortion } },
+        });
+      }
     }
 
     if (
@@ -8513,7 +9015,7 @@ const reversePayment = async (
         invoice.type === 'package_fee' ||
         invoice.migrationFeeRecord?.category.code.toUpperCase() === 'ADMISSION')
     ) {
-      await syncAdmissionPaymentState(tx, invoice.studentId);
+      await syncAdmissionPaymentState(tx, invoice.studentId, { allowDemotion: false });
     }
 
     await logAudit(tx, {
@@ -8522,7 +9024,12 @@ const reversePayment = async (
       entityId: payment.paymentNo ?? payment.id,
       actor: opts.actor,
       reason: opts.reason,
-      meta: { invoiceId: payment.invoiceId, amount: payment.amount, reversal: opts.mode },
+      meta: {
+        invoiceId: payment.invoiceId,
+        amount: payment.amount,
+        creditAmount: payment.creditAmount ?? 0,
+        reversal: opts.mode,
+      },
     });
 
     return { ...updatedPayment };
@@ -8615,12 +9122,6 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
 
   const { studentId, packageId } = parsed.data;
 
-  const priorInvoice = await prisma.invoice.findFirst({
-    where: { studentId, packageId, status: { not: 'voided' } },
-    include: { items: true },
-  });
-  if (priorInvoice) return res.json(priorInvoice);
-
   const pkg = await prisma.admissionPackage.findUnique({
     where: { id: packageId },
     include: { feeItems: true }
@@ -8631,6 +9132,31 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
     return res.status(400).json({ error: 'Admission package fee amounts cannot be negative.' });
   }
 
+  const expectedAdmissionNotes = `Admission fee for package: ${pkg.name}`;
+  const findExistingPackageInvoice = async (
+    db: PrismaClient | Prisma.TransactionClient,
+  ): Promise<any | null> => {
+    const direct = await db.invoice.findFirst({
+      where: { studentId, packageId, status: { not: 'voided' } },
+      include: { items: true },
+    });
+    if (direct) return direct;
+    // Admission invoices created before packageId was recorded are still
+    // matched through the package fee-record note so /invoices/from-package
+    // cannot bill the same admission package a second time.
+    const legacy = await db.invoice.findMany({
+      where: { studentId, packageId: null, type: 'admission', status: { not: 'voided' } },
+      include: { items: true, migrationFeeRecord: { select: { notes: true } } },
+    });
+    const match = legacy.find((invoice) => invoice.migrationFeeRecord?.notes === expectedAdmissionNotes);
+    if (!match) return null;
+    const { migrationFeeRecord: _notes, ...clean } = match;
+    return clean;
+  };
+
+  const priorInvoice = await findExistingPackageInvoice(prisma);
+  if (priorInvoice) return res.json(priorInvoice);
+
   const totalAmount = pkg.feeItems.reduce((sum, item) => sum.plus(item.amount), money(0));
 
   try {
@@ -8640,10 +9166,7 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
       `;
       if (lockedStudent.length === 0) throw new HttpError(404, 'Student not found.');
 
-      const existing = await tx.invoice.findFirst({
-        where: { studentId, packageId, status: { not: 'voided' } },
-        include: { items: true },
-      });
+      const existing = await findExistingPackageInvoice(tx);
       if (existing) return existing;
 
       const student = await tx.student.findUnique({ where: { id: studentId } });
@@ -8655,7 +9178,7 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
       const admissionYear = dhakaDateParts(student.admissionDate).year;
       const { invoiceNo } = await nextInvoiceNumber(tx, academicYear);
 
-      return tx.invoice.create({
+      const created = await tx.invoice.create({
         data: {
           studentId,
           packageId,
@@ -8675,6 +9198,12 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
         },
         include: { items: true },
       });
+      await applyStudentCreditToInvoice(tx, created.id);
+      const refreshed = await tx.invoice.findUnique({
+        where: { id: created.id },
+        include: { items: true },
+      });
+      return refreshed ?? created;
     }, MONEY_TX_OPTIONS);
 
     res.json(invoice);
@@ -8683,10 +9212,7 @@ app.post('/invoices/from-package', authMiddleware, authMiddleware, checkRole(['A
       return res.status(error.status).json({ error: error.message });
     }
     if (error?.code === 'P2002') {
-      const existing = await prisma.invoice.findFirst({
-        where: { studentId, packageId, status: { not: 'voided' } },
-        include: { items: true },
-      });
+      const existing = await findExistingPackageInvoice(prisma);
       if (existing) return res.json(existing);
     }
     console.error('Create invoice from package error:', error);
@@ -8727,6 +9253,7 @@ app.post('/staff', authMiddleware, authMiddleware, checkRole(['Admin', 'Teacher'
     phone: z.string().min(1),
     avatar: z.string().optional(),
     status: z.string().optional(),
+    salary: z.number().positive().optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
@@ -8737,6 +9264,16 @@ app.post('/staff', authMiddleware, authMiddleware, checkRole(['Admin', 'Teacher'
 app.put('/staff/:id', authMiddleware, authMiddleware, checkRole(['Admin', 'Teacher']), async (req: Request, res: Response) => {
   const { id } = req.params;
   const staff = await prisma.staff.update({ where: { id }, data: req.body });
+  res.json(staff);
+});
+
+app.put('/staff/:id/salary', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  const parsed = z.object({ salary: z.number().positive() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const staff = await prisma.staff.update({
+    where: { id: req.params.id },
+    data: { salary: parsed.data.salary },
+  });
   res.json(staff);
 });
 
@@ -8762,39 +9299,93 @@ app.get('/salaries/staff', authMiddleware, authMiddleware, checkRole(['Admin']),
 app.post('/salaries/staff/process', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const schema = z.object({
     staffIds: z.array(z.string()).min(1),
-    month: z.number().min(1).max(12),
-    year: z.number(),
-    paymentDate: z.string().transform(d => new Date(d)),
-    baseSalary: z.number().positive().optional()
+    month: z.number().int().min(1).max(12),
+    year: z.number().int().min(2000).max(2100),
+    paymentDate: z.string().transform(d => new Date(d)).refine(d => !Number.isNaN(d.getTime()), 'Invalid paymentDate'),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-  const { staffIds, paymentDate, baseSalary } = parsed.data;
-
-  const staff = await prisma.staff.findMany({ where: { id: { in: staffIds } } });
-  const results = [];
-
-  for (const s of staff) {
-    // Use provided baseSalary or default to 1000
-    // Note: Staff model doesn't have salary field, so we use API parameter or default
-    const salary = baseSalary ?? 1000;
-    const staffSalary = await prisma.staffSalary.create({
-      data: {
-        staffId: s.id,
-        baseSalary: salary,
-        netSalary: salary,
-        paymentDate,
-        status: 'Pending'
-      }
-    });
-    results.push(staffSalary);
+  const { staffIds, month, year, paymentDate } = parsed.data;
+  if (new Set(staffIds).size !== staffIds.length) {
+    return res.status(400).json({ error: 'Duplicate staff IDs are not allowed.' });
   }
-  res.json(results);
+  const periodKey = `${year}-${String(month).padStart(2, '0')}`;
+
+  const staff = (await prisma.staff.findMany({ where: { id: { in: staffIds } } }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (staff.length !== staffIds.length) {
+    return res.status(400).json({ error: 'One or more selected staff members could not be found.' });
+  }
+  try {
+    const results = await prisma.$transaction(async (tx) => {
+      const out: any[] = [];
+      for (const s of staff) {
+        await tx.$queryRaw<Array<{ locked: string }>>`
+          SELECT pg_advisory_xact_lock(hashtext(${`staff-salary:${s.id}:${periodKey}`}))::text AS locked
+        `;
+        const existing = await tx.staffSalary.findFirst({
+          where: {
+            staffId: s.id,
+            OR: [{ periodKey }, { salaryYear: year, salaryMonth: month }],
+          },
+          orderBy: { createdAt: 'asc' },
+        });
+        if (existing) {
+          out.push(existing);
+          continue;
+        }
+        if (s.salary == null) {
+          throw new HttpError(400, `No salary is assigned to ${s.name}. Assign a monthly salary before processing payroll.`);
+        }
+        const salary = money(s.salary);
+        const staffSalary = await tx.staffSalary.create({
+          data: {
+            staffId: s.id,
+            baseSalary: salary,
+            netSalary: salary,
+            paymentDate,
+            status: 'Pending',
+            salaryYear: year,
+            salaryMonth: month,
+            periodKey,
+          },
+        });
+        out.push(staffSalary);
+      }
+      return out;
+    }, { maxWait: 5000, timeout: 30000 });
+    const staffById = new Map(staff.map((employee) => [employee.id, employee]));
+    res.json(results.map((salary) => ({
+      ...salary,
+      staffName: staffById.get(salary.staffId)?.name ?? 'Unknown',
+      employeeId: staffById.get(salary.staffId)?.employeeId ?? '',
+    })));
+  } catch (error: any) {
+    if (error instanceof HttpError) return res.status(error.status).json({ error: error.message });
+    console.error('Process staff salaries error:', error);
+    res.status(500).json({ error: 'Failed to process staff salaries', details: error.message });
+  }
 });
 
 app.post('/salaries/staff/:id/pay', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { id } = req.params;
   const result = await prisma.$transaction(async (tx) => {
+    const salary = await tx.staffSalary.findUnique({ where: { id } });
+    if (!salary) throw new HttpError(404, 'Salary record not found');
+
+    // Serialize pay/process for the same person+month so two duplicate legacy
+    // records cannot both be paid concurrently.
+    const periodKey = salary.periodKey ?? (
+      salary.salaryYear != null && salary.salaryMonth != null
+        ? `${salary.salaryYear}-${String(salary.salaryMonth).padStart(2, '0')}`
+        : null
+    );
+    if (periodKey) {
+      await tx.$queryRaw<Array<{ locked: string }>>`
+        SELECT pg_advisory_xact_lock(hashtext(${`staff-salary:${salary.staffId}:${periodKey}`}))::text AS locked
+      `;
+    }
+
     // Check if payment ledger entry already exists to prevent double-counting
     const existingLedger = await tx.ledgerEntry.findFirst({
       where: {
@@ -8807,8 +9398,22 @@ app.post('/salaries/staff/:id/pay', authMiddleware, authMiddleware, checkRole(['
       throw new HttpError(400, 'Payment has already been recorded');
     }
 
-    const salary = await tx.staffSalary.findUnique({ where: { id } });
-    if (!salary) throw new HttpError(404, 'Salary record not found');
+    // A duplicate legacy record for the same staff member/month must not also be paid.
+    if (salary.salaryYear != null && salary.salaryMonth != null) {
+      const otherPaid = await tx.staffSalary.findFirst({
+        where: {
+          id: { not: salary.id },
+          staffId: salary.staffId,
+          salaryYear: salary.salaryYear,
+          salaryMonth: salary.salaryMonth,
+          status: 'Paid',
+        },
+        select: { id: true },
+      });
+      if (otherPaid) {
+        throw new HttpError(409, 'Another salary for this staff member in the same month is already paid.');
+      }
+    }
 
     // Conditional claim: concurrent pay requests can only create one ledger row.
     const claimed = await tx.staffSalary.updateMany({
@@ -8839,6 +9444,47 @@ app.post('/salaries/staff/:id/pay', authMiddleware, authMiddleware, checkRole(['
   res.json(result);
 });
 
+app.delete('/salaries/staff/:id', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  const { id } = req.params;
+  try {
+    await prisma.$transaction(async (tx) => {
+      // Lock the row first so a concurrent pay cannot flip it to Paid between
+      // these checks and the delete.
+      await tx.$queryRaw`SELECT id FROM "StaffSalary" WHERE id = ${id} FOR UPDATE`;
+      const salary = await tx.staffSalary.findUnique({ where: { id } });
+      if (!salary) throw new HttpError(404, 'Salary record not found');
+      if (salary.status === 'Paid') {
+        throw new HttpError(409, 'Paid salary records cannot be deleted.');
+      }
+      const ledger = await tx.ledgerEntry.findFirst({
+        where: { type: 'expense', referenceInvoice: id },
+        select: { id: true },
+      });
+      if (ledger) {
+        throw new HttpError(409, 'This salary has ledger entries and cannot be deleted.');
+      }
+      await tx.staffSalary.delete({ where: { id } });
+      await logAudit(tx, {
+        action: 'salary.delete',
+        entity: 'StaffSalary',
+        entityId: id,
+        actor: (req as any).user?.email ?? (req as any).user?.name,
+        reason: 'Unpaid staff salary record deleted',
+      });
+    });
+    res.status(204).send();
+  } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    if (error.code === 'P2025') {
+      return res.status(404).json({ error: 'Salary record not found' });
+    }
+    console.error('Delete staff salary error:', error);
+    res.status(500).json({ error: 'Failed to delete salary', details: error.message });
+  }
+});
+
 // Ledger & Transactions
 app.get('/finance/transactions', authMiddleware, authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
   const { type, category, page = '1', limit = '20' } = req.query;
@@ -8854,7 +9500,7 @@ app.get('/finance/transactions', authMiddleware, authMiddleware, checkRole(['Adm
   const [entries, total] = await Promise.all([
     prisma.ledgerEntry.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
       skip,
       take: limitNum
     }),
@@ -8876,7 +9522,7 @@ app.get('/finance/income', authMiddleware, authMiddleware, checkRole(['Admin']),
   const [entries, total] = await Promise.all([
     prisma.ledgerEntry.findMany({
       where: { ...ACTIVE_LEDGER, type: 'income' },
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
       skip,
       take: limitNum
     }),
@@ -9045,6 +9691,7 @@ app.post('/finance/income', authMiddleware, authMiddleware, checkRole(['Admin'])
   if (!value.gt(0)) return res.status(400).json({ error: 'Amount must be greater than 0.' });
 
   let when = new Date();
+  const hasExplicitDate = Boolean(date);
   if (date) {
     const parsed = new Date(date);
     if (Number.isNaN(parsed.getTime())) {
@@ -9053,20 +9700,145 @@ app.post('/finance/income', authMiddleware, authMiddleware, checkRole(['Admin'])
     when = parsed;
   }
 
-  const entry = await prisma.ledgerEntry.create({
-    data: {
-      type: 'income',
-      // Store the category label verbatim so it matches the managed
-      // FinanceCategory names exactly (rename propagation relies on that).
-      category: label,
-      amount: value,
-      date: when,
-      referenceInvoice: reference ? String(reference) : null,
-    },
-  });
+  const notesText = typeof notes === 'string' ? notes.trim() : '';
+  const referenceText = reference ? String(reference) : null;
+  const rawIdempotencyKey = req.headers['idempotency-key'];
+  const headerKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+  if (headerKey.length > 200) {
+    return res.status(400).json({ error: 'Idempotency-Key must be at most 200 characters.' });
+  }
+  const actor = (req as any).user?.email ?? (req as any).user?.name ?? null;
 
-  res.status(201).json(entry);
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      // Serialize retries of the same manual entry so a double-click cannot
+      // create two rows even when it arrives concurrently.
+      const lockKey = headerKey
+        ? `ledger-idem:${headerKey}`
+        : `fin-income-nat:${label}|${value.toFixed(2)}|${hasExplicitDate ? when.toISOString() : dhakaDateKey(new Date())}|${referenceText ?? ''}|${notesText}`;
+      await tx.$queryRaw<Array<{ locked: string }>>`
+        SELECT pg_advisory_xact_lock(hashtext(${lockKey}))::text AS locked
+      `;
+
+      if (headerKey) {
+        const existing = await tx.ledgerEntry.findUnique({ where: { idempotencyKey: headerKey } });
+        if (existing) {
+          const same =
+            existing.type === 'income' &&
+            existing.isManual &&
+            existing.category === label &&
+            money(existing.amount).equals(value) &&
+            (!hasExplicitDate || existing.date.getTime() === when.getTime()) &&
+            (existing.referenceInvoice ?? null) === referenceText &&
+            (existing.notes ?? '') === notesText;
+          if (!same) {
+            throw new HttpError(409, 'Idempotency-Key was already used for a different entry.');
+          }
+          return { entry: existing, created: false };
+        }
+      } else {
+        // No key: treat an identical manual entry resubmitted within 10 minutes
+        // as a retry rather than a second receipt.
+        const duplicateWhere: any = {
+          ...ACTIVE_LEDGER,
+          type: 'income',
+          isManual: true,
+          category: label,
+          amount: value,
+          referenceInvoice: referenceText,
+          notes: notesText || null,
+          createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) },
+        };
+        if (hasExplicitDate) duplicateWhere.date = when;
+        const duplicate = await tx.ledgerEntry.findFirst({
+          where: duplicateWhere,
+          orderBy: { createdAt: 'desc' },
+        });
+        if (duplicate) return { entry: duplicate, created: false };
+      }
+
+      const entry = await tx.ledgerEntry.create({
+        data: {
+          type: 'income',
+          // Store the category label verbatim so it matches the managed
+          // FinanceCategory names exactly (rename propagation relies on that).
+          category: label,
+          amount: value,
+          date: when,
+          referenceInvoice: referenceText,
+          notes: notesText || null,
+          isManual: true,
+          idempotencyKey: headerKey || null,
+        },
+      });
+      await logAudit(tx, {
+        action: 'income.create',
+        entity: 'LedgerEntry',
+        entityId: entry.id,
+        actor,
+        reason: `Manual income ${label} of ${value}`,
+        meta: { category: label, amount: value.toNumber(), date: when.toISOString() },
+      });
+      return { entry, created: true };
+    });
+    res.status(result.created ? 201 : 200).json(result.entry);
+  } catch (error: any) {
+    if (error instanceof HttpError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    if (error?.code === 'P2002') {
+      return res.status(409).json({ error: 'Idempotency-Key was already used for a different entry.' });
+    }
+    console.error('Manual income error:', error);
+    res.status(500).json({ error: 'Failed to record income' });
+  }
 });
+
+// Void a manual income entry. Kept as a soft void (reversedAt) so the row stays
+// in the audit trail while every report/profit total stops counting it.
+const voidManualIncome = async (req: Request, res: Response) => {
+  const { id } = req.params;
+  try {
+    const entry = await prisma.ledgerEntry.findUnique({ where: { id } });
+    if (!entry || entry.type !== 'income') {
+      return res.status(404).json({ error: 'Income entry not found' });
+    }
+    // Allow new manual rows and legacy hand-entered income that has no system
+    // payment/fee/student linkage (store sales are system rows with category store_sale).
+    const isManualEntry =
+      entry.isManual ||
+      (!entry.paymentId &&
+        !entry.studentId &&
+        !entry.feeRecordId &&
+        entry.category !== 'store_sale');
+    if (!isManualEntry) {
+      return res.status(400).json({ error: 'Only manual income entries can be voided here.' });
+    }
+    if (entry.reversedAt) return res.json(entry);
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const voided = await tx.ledgerEntry.update({
+        where: { id },
+        data: { reversedAt: new Date() },
+      });
+      await logAudit(tx, {
+        action: 'income.void',
+        entity: 'LedgerEntry',
+        entityId: id,
+        actor: (req as any).user?.email ?? (req as any).user?.name,
+        reason: 'Manual income voided',
+        meta: { category: entry.category, amount: Number(entry.amount) },
+      });
+      return voided;
+    });
+    res.json(updated);
+  } catch (error: any) {
+    console.error('Void manual income error:', error);
+    res.status(500).json({ error: 'Failed to void income entry' });
+  }
+};
+app.post('/finance/income/:id/void', authMiddleware, checkRole(['Admin']), voidManualIncome);
+app.delete('/finance/income/:id', authMiddleware, checkRole(['Admin']), voidManualIncome);
 
 /**
  * GET /finance/expenses
@@ -9140,28 +9912,34 @@ app.get('/finance/reports/summary', authMiddleware, authMiddleware, checkRole(['
   }
   if (Object.keys(dateFilter).length) where.date = dateFilter;
 
-  const entries = await prisma.ledgerEntry.findMany({ where: { ...where, ...ACTIVE_LEDGER } });
-  const income = entries.filter(e => e.type === 'income').reduce((s, e) => s.plus(e.amount), money(0));
-  const expense = entries.filter(e => e.type === 'expense').reduce((s, e) => s.plus(e.amount), money(0));
-
-  // Income and expense are totalled separately, so their per-category breakdowns
-  // must be too. Merging them into one map let an expense such as
-  // 'store_purchase' be reported as income purely because the caller guessed
-  // from the category name.
-  const bucket = (type: string) =>
-    entries
-      .filter(e => e.type === type)
-      .reduce((acc: Record<string, number>, e) => {
-        acc[e.category] = money(acc[e.category] ?? 0).plus(e.amount).toNumber();
-        return acc;
-      }, {});
+  // Aggregate in SQL rather than loading every matching ledger row; with no
+  // date filters this summary covers the entire history.
+  const grouped = await prisma.ledgerEntry.groupBy({
+    by: ['type', 'category'],
+    where: { ...where, ...ACTIVE_LEDGER },
+    _sum: { amount: true },
+  });
+  let income = money(0);
+  let expense = money(0);
+  const incomeByCategory: Record<string, number> = {};
+  const expenseByCategory: Record<string, number> = {};
+  for (const g of grouped) {
+    const amount = money(g._sum.amount);
+    if (g.type === 'income') {
+      income = income.plus(amount);
+      incomeByCategory[g.category] = money(incomeByCategory[g.category] ?? 0).plus(amount).toNumber();
+    } else if (g.type === 'expense') {
+      expense = expense.plus(amount);
+      expenseByCategory[g.category] = money(expenseByCategory[g.category] ?? 0).plus(amount).toNumber();
+    }
+  }
 
   res.json({
     totalIncome: income,
     totalExpense: expense,
     netProfit: income.minus(expense),
-    incomeByCategory: bucket('income'),
-    expenseByCategory: bucket('expense'),
+    incomeByCategory,
+    expenseByCategory,
   });
 });
 
@@ -9231,7 +10009,7 @@ app.get('/finance/fees/summary', authMiddleware, authMiddleware, checkRole(['Adm
             i."dueDate",
             GREATEST(
               i."totalAmount" - COALESCE(SUM(
-                CASE WHEN p.status IS NULL OR p.status = 'active' THEN p.amount ELSE 0 END
+                CASE WHEN p.status IS NULL OR p.status = 'active' THEN p.amount - p."creditAmount" ELSE 0 END
               ), 0),
               0
             ) AS balance
@@ -9258,6 +10036,7 @@ app.get('/finance/fees/summary', authMiddleware, authMiddleware, checkRole(['Adm
           COALESCE(SUM(amount), 0) AS "collectedThisMonth"
         FROM "Payment"
         WHERE (status IS NULL OR status = 'active')
+          AND COALESCE("method", '') <> 'advance_credit'
           AND "date" >= ${startMonth} AND "date" < ${endMonth}
       `,
     ]);
@@ -9602,7 +10381,7 @@ app.get('/permissions', authMiddleware, checkRole(['Admin']), async (_req: Reque
       include: { permission: true }
     });
     const classes = await prisma.schoolClass.findMany({
-      orderBy: [{ name: 'asc' }, { section: 'asc' }]
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }]
     });
 
     res.json({
@@ -9658,11 +10437,16 @@ app.get('/class-subject-teachers', authMiddleware, checkRole(['Admin']), async (
   try {
     const [assignments, teachers, classes, subjects] = await Promise.all([
       prisma.classSubjectTeacher.findMany({
-        orderBy: [{ class: { name: 'asc' } }, { class: { section: 'asc' } }, { subject: { name: 'asc' } }],
+        orderBy: [
+          { class: { sortOrder: 'asc' } },
+          { class: { name: 'asc' } },
+          { class: { section: 'asc' } },
+          { subject: { name: 'asc' } },
+        ],
         include: { teacher: true, class: true, subject: true }
       }),
       prisma.teacher.findMany({ orderBy: { name: 'asc' } }),
-      prisma.schoolClass.findMany({ orderBy: [{ name: 'asc' }, { section: 'asc' }] }),
+      prisma.schoolClass.findMany({ orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }] }),
       prisma.subject.findMany({ orderBy: { name: 'asc' } })
     ]);
 
@@ -10412,7 +11196,7 @@ async function teacherScopeClasses(teacher: any, scope: 'attendance' | 'marks') 
   const classTeacherIds = new Set((teacher.classes || []).map((c: any) => c.id));
   const classes = await prisma.schoolClass.findMany({
     where: { id: { in: Array.from(allowed) } },
-    orderBy: [{ name: 'asc' }, { section: 'asc' }]
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }]
   });
   return Promise.all(
     classes.map(async (cls: any) => ({
@@ -10594,11 +11378,12 @@ app.get('/teacher/classes/:id/students', authMiddleware, checkRole(['Teacher']),
       return res.status(404).json({ error: 'Class not found' });
     }
 
-    // Get students for this class using Student model
+    // Get students for this class using Student model (on-roll only)
     const students = await prisma.student.findMany({
       where: {
         class: classInfo.name,
-        section: classInfo.section
+        section: classInfo.section,
+        status: ACTIVE_STUDENT_STATUS
       },
       select: {
         id: true,
@@ -10861,7 +11646,7 @@ function routineColorFor(name: string): string {
 app.get('/class-routine/classes', authMiddleware, authMiddleware, checkRole(['Admin', 'Teacher']), async (_req: Request, res: Response) => {
   try {
     const classes = await prisma.schoolClass.findMany({
-      orderBy: { name: 'asc' },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }, { section: 'asc' }],
       select: {
         id: true,
         name: true,

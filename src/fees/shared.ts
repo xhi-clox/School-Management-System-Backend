@@ -2,6 +2,16 @@ import { Prisma, PrismaClient } from '@prisma/client';
 
 export type Tx = Prisma.TransactionClient;
 
+export class HttpError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
 export const money = (v: any): Prisma.Decimal => new Prisma.Decimal(v ?? 0);
 export const roundMoney = (v: any): Prisma.Decimal => money(v).toDecimalPlaces(2);
 export const toNumber = (v: any): number => money(v).toNumber();
@@ -53,8 +63,14 @@ export const isVoided = (p: { status?: string | null }): boolean => {
   return status === 'voided' || status === 'refunded';
 };
 
-export const netPaid = (payments?: Array<{ amount: any }>): Prisma.Decimal =>
-  (payments ?? []).filter((p: any) => !isVoided(p)).reduce((s, p) => s.plus(money(p.amount)), money(0));
+export const netPaid = (
+  payments?: Array<{ amount: any; creditAmount?: any }>,
+): Prisma.Decimal =>
+  (payments ?? [])
+    .filter((p: any) => !isVoided(p))
+    // Only the part applied to the invoice counts as paid here; an overpayment
+    // portion lives in StudentCredit until it is applied to another invoice.
+    .reduce((s, p) => s.plus(money(p.amount).minus(money(p.creditAmount ?? 0))), money(0));
 
 export const invoiceBalance = (
   inv: { totalAmount: any; status?: string | null },
@@ -426,7 +442,7 @@ export const lockInvoice = async (tx: Tx, invoiceId: string): Promise<void> => {
  */
 export const recalcInvoiceTx = async (tx: Tx, invoiceId: string) => {
   const rows = await tx.$queryRaw<Array<{ total: string | number }>>(
-    Prisma.sql`SELECT COALESCE(SUM(amount), 0) AS total FROM "Payment" WHERE "invoiceId" = ${invoiceId} AND (status IS NULL OR status = 'active')`,
+    Prisma.sql`SELECT COALESCE(SUM(amount - "creditAmount"), 0) AS total FROM "Payment" WHERE "invoiceId" = ${invoiceId} AND (status IS NULL OR status = 'active')`,
   );
   const total = money(rows[0]?.total ?? 0);
   const inv = await tx.invoice.findUnique({

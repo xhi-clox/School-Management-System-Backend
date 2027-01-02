@@ -1,0 +1,2 @@
+ALTER TABLE "Staff"
+ADD COLUMN "salary" DECIMAL(65,30);

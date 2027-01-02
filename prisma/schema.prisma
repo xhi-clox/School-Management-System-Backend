@@ -125,6 +125,19 @@ model Student {
   // New Fee System Relations
   feeRecords   FeeRecord[]
   feeOverrides StudentFeeOverride[]
+  credit       StudentCredit?
+}
+
+// Overpayments are kept as a per-student credit balance and auto-applied to
+// future invoices. Ledger income is booked when the cash is received.
+model StudentCredit {
+  id        String   @id @default(cuid())
+  studentId String   @unique
+  balance   Decimal  @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 }
 
 model Guardian {
@@ -266,6 +279,9 @@ model Payment {
   id             String    @id @default(cuid())
   invoiceId      String
   amount         Decimal
+  // Portion of `amount` that exceeded the invoice balance and was moved to
+  // StudentCredit. Invoice paid totals count (amount - creditAmount).
+  creditAmount   Decimal   @default(0)
   method         String
   transactionRef String?
   receivedBy     String?
@@ -286,10 +302,31 @@ model Payment {
   feeRecordId String?
   feeRecord   FeeRecord? @relation("FeeRecordPayments", fields: [feeRecordId], references: [id], onDelete: SetNull)
 
+  // Shared by all per-invoice payments created by one "create and collect"
+  // request. Null for single payments that did not come from a collection.
+  collectionId String?
+
   invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
 
   @@index([invoiceId, status])
   @@index([feeRecordId])
+  @@index([collectionId])
+}
+
+// Idempotency + receipt record for POST /fees/records/collect. One row per
+// collection request; payments created by it share its id in Payment.collectionId.
+model FeeCollection {
+  id             String   @id @default(cuid())
+  idempotencyKey String   @unique
+  requestHash    String
+  studentId      String
+  batchId        String
+  totalAmount    Decimal
+  response       Json
+  createdAt      DateTime @default(now())
+
+  @@index([studentId])
+  @@index([batchId])
 }
 
 model LedgerEntry {
@@ -318,6 +355,14 @@ model LedgerEntry {
   // audit but must be excluded from every income/expense/profit total, otherwise
   // voiding a payment would leave the original income counted in full.
   reversedAt DateTime?
+
+  // Free-text note captured from manual income/expense forms.
+  notes String?
+  // True for rows entered by hand via the finance forms (not system payments,
+  // salary/store postings) so they can be safely deduplicated and voided.
+  isManual Boolean @default(false)
+  // Optional client-supplied Idempotency-Key for manual entries.
+  idempotencyKey String? @unique
 
   feeRecord        FeeRecord?   @relation(fields: [feeRecordId], references: [id], onDelete: SetNull)
   feeCategoryModel FeeCategory? @relation(fields: [feeCategoryId], references: [id], onDelete: SetNull)
@@ -403,6 +448,7 @@ model Sale {
   studentId     String?
   saleDate      DateTime   @default(now())
   totalAmount   Decimal    @default(0)
+  amountPaid    Decimal    @default(0)
   paymentStatus String     @default("unpaid")
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
@@ -416,6 +462,9 @@ model SaleItem {
   productId String
   quantity  Int
   price     Decimal
+  // Cost price snapshot at the moment of sale. Editing Product.purchasePrice
+  // later must not rewrite historical profit.
+  purchaseCost Decimal?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   sale      Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
@@ -481,6 +530,7 @@ model Staff {
   phone       String
   avatar      String?
   status      String        @default("Active")
+  salary      Decimal?
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
   salaries    StaffSalary[]
@@ -515,10 +565,17 @@ model TeacherSalary {
   netSalary   Decimal
   paymentDate DateTime
   status      String   @default("Pending")
+  // Payroll period the record belongs to. periodKey is only populated for new
+  // rows so the unique index prevents new duplicates without failing on any
+  // legacy duplicate rows already in the database.
+  salaryYear  Int?
+  salaryMonth Int?
+  periodKey   String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   teacher     Teacher  @relation(fields: [teacherId], references: [id])
 
+  @@unique([teacherId, periodKey])
   @@index([teacherId])
   @@index([status])
   @@index([paymentDate])
@@ -534,10 +591,14 @@ model StaffSalary {
   netSalary   Decimal
   paymentDate DateTime
   status      String   @default("Pending")
+  salaryYear  Int?
+  salaryMonth Int?
+  periodKey   String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
   staff       Staff    @relation(fields: [staffId], references: [id])
 
+  @@unique([staffId, periodKey])
   @@index([staffId])
   @@index([status])
   @@index([paymentDate])
@@ -578,6 +639,7 @@ model SchoolClass {
   id        String   @id @default(cuid())
   name      String
   section   String
+  sortOrder Int      @default(0)
   teacherId String?
   teacher   Teacher? @relation(fields: [teacherId], references: [id])
   createdAt DateTime @default(now())
@@ -601,6 +663,8 @@ model SchoolClass {
 
   // New Fee System
   feeAssignments FeeAssignment[]
+
+  @@index([sortOrder, name, section])
 }
 
 model FeeStructure {
@@ -1153,6 +1217,8 @@ model FeeRecord {
   amountSource String  @default("manual")
   /** Set to "<studentId>:<categoryId>" for one-time categories; a partial unique index enforces one charge per student/category. */
   oneTimeKey   String?
+  /** Shared by bills created together in one "create and collect" request. Null for older/single records. */
+  batchId      String?
   status       String  @default("due") // "due" | "partial" | "paid" | "waived" | "cancelled" | "voided"
 
   createdAt DateTime @default(now())
@@ -1188,6 +1254,7 @@ model FeeRecord {
   @@index([source])
   @@index([amountSource])
   @@index([createdAt])
+  @@index([batchId])
 }
 
 model StudentFeeOverride {

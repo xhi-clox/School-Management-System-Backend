@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { authMiddleware } from '../auth';
 import { checkRole } from '../checkRole';
 import { prisma } from '../prisma';
-import { money } from './shared';
+import { HttpError, invoiceBalance, money, netPaid, roundMoney } from './shared';
 import { buildGenerationPreview, runGeneration } from './generation';
 import {
   createFeeRecord,
@@ -15,6 +15,7 @@ import {
   FeeError,
   assertBillingPeriod,
 } from './records';
+import { collectFeeRecords } from './collect';
 
 const router = Router();
 
@@ -143,12 +144,90 @@ const bulkCreateFeeRecordsSchema = refineDiscount(z.object({
   prorate: z.boolean().optional(),
 }));
 
+const collectPaymentSchema = z.object({
+  amount: z
+    .union([z.number(), z.string()])
+    .transform((v, ctx) => {
+      const n = typeof v === 'number' ? v : Number(String(v).trim());
+      if (!Number.isFinite(n)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Amount must be a valid number.' });
+        return z.NEVER;
+      }
+      const rounded = roundMoney(n);
+      if (rounded.lt('0.01')) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Amount must be at least 0.01.' });
+        return z.NEVER;
+      }
+      return rounded;
+    }),
+  method: z.string().min(1),
+  transactionRef: z.string().optional(),
+  date: z.string().optional(),
+});
+
+/**
+ * Create-and-collect: creates missing bills for category x month combinations
+ * and optionally collects a payment across them plus selected existing unpaid
+ * invoices, in one transaction. Idempotency-Key is required on the request.
+ */
+const collectFeeRecordsSchema = refineDiscount(
+  z
+    .object({
+      studentId: z.string().min(1),
+      categoryIds: z
+        .array(z.string().min(1))
+        .max(10)
+        .default([])
+        .refine((ids) => new Set(ids).size === ids.length, {
+          message: 'Duplicate categoryIds are not allowed.',
+        }),
+      billingPeriods: z
+        .array(billingPeriodSchema)
+        .max(24)
+        .default([])
+        .refine((periods) => new Set(periods).size === periods.length, {
+          message: 'Duplicate billingPeriods are not allowed.',
+        }),
+      amount: optionalPositiveMoney,
+      discountType: z.enum(['percentage', 'fixed']).optional(),
+      discountValue: optionalPositiveMoney,
+      notes: z.string().optional(),
+      prorate: z.boolean().optional(),
+      existingInvoiceIds: z
+        .array(z.string().min(1))
+        .max(100)
+        .default([])
+        .refine((ids) => new Set(ids).size === ids.length, {
+          message: 'Duplicate existingInvoiceIds are not allowed.',
+        }),
+      expectedTotal: nonNegativeMoney,
+      payment: collectPaymentSchema.optional(),
+    })
+    .superRefine((data, ctx) => {
+      if (
+        (data.categoryIds.length === 0 || data.billingPeriods.length === 0) &&
+        data.existingInvoiceIds.length === 0
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Provide categoryIds and billingPeriods, or existingInvoiceIds.',
+        });
+      }
+      if (data.categoryIds.length * data.billingPeriods.length > 100) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Too many records requested (max 100 per submission).',
+        });
+      }
+    }),
+);
+
 /** Single error shape for the whole router. */
 function sendError(res: Response, error: any) {
   if (error instanceof z.ZodError) {
     return res.status(400).json({ error: 'Invalid input', details: error.errors });
   }
-  if (error instanceof FeeError) {
+  if (error instanceof FeeError || error instanceof HttpError) {
     return res.status(error.status).json({ error: error.message });
   }
   if (error?.code === 'P2002') {
@@ -409,7 +488,12 @@ router.get('/assignments', authMiddleware, checkRole(['Admin']), async (req: Req
     const assignments = await prisma.feeAssignment.findMany({
       where,
       include: { category: true, class: true },
-      orderBy: [{ category: { name: 'asc' } }, { class: { name: 'asc' } }],
+      orderBy: [
+        { category: { name: 'asc' } },
+        { class: { sortOrder: 'asc' } },
+        { class: { name: 'asc' } },
+        { class: { section: 'asc' } },
+      ],
     });
 
     res.json(assignments);
@@ -603,6 +687,136 @@ router.post('/records/bulk/preview', authMiddleware, checkRole(['Admin']), async
 });
 
 /**
+ * POST /fees/records/collect
+ * Create missing bills for one student and optionally collect a payment across
+ * the new bills and selected existing unpaid invoices in one transaction.
+ */
+router.post('/records/collect', authMiddleware, checkRole(['Admin']), async (req: Request, res: Response) => {
+  try {
+    const input = collectFeeRecordsSchema.parse(req.body ?? {});
+
+    const rawIdempotencyKey = req.headers['idempotency-key'];
+    const idempotencyKey = typeof rawIdempotencyKey === 'string' ? rawIdempotencyKey.trim() : '';
+    if (!idempotencyKey) {
+      return res.status(400).json({ error: 'Idempotency-Key header is required.' });
+    }
+    if (idempotencyKey.length > 200) {
+      return res.status(400).json({ error: 'Idempotency-Key must be at most 200 characters.' });
+    }
+
+    let paymentDate: Date | undefined;
+    if (input.payment?.date !== undefined && input.payment.date !== '') {
+      paymentDate = new Date(input.payment.date);
+      if (Number.isNaN(paymentDate.getTime())) {
+        return res.status(400).json({ error: 'date must be a valid date.' });
+      }
+    }
+
+    const result = await collectFeeRecords(prisma, {
+      studentId: input.studentId,
+      categoryIds: input.categoryIds,
+      billingPeriods: input.billingPeriods,
+      amount: input.amount ?? null,
+      discountType: input.discountType ?? null,
+      discountValue: input.discountValue ?? null,
+      notes: input.notes ?? null,
+      prorate: input.prorate,
+      existingInvoiceIds: input.existingInvoiceIds,
+      expectedTotal: roundMoney(input.expectedTotal),
+      payment: input.payment
+        ? {
+            amount: input.payment.amount,
+            method: input.payment.method,
+            transactionRef: input.payment.transactionRef ?? null,
+            date: paymentDate,
+          }
+        : null,
+      idempotencyKey,
+      actor: actorFromRequest(req),
+    });
+
+    return res.json(result);
+  } catch (error: any) {
+    return sendError(res, error);
+  }
+});
+
+/**
+ * GET /fees/students/:studentId/unpaid-bills
+ * Lists every non-voided invoice for a student that still has a balance,
+ * including its bridged fee category/billing period and Paid/Partial/Due state.
+ */
+router.get(
+  '/students/:studentId/unpaid-bills',
+  authMiddleware,
+  checkRole(['Admin']),
+  async (req: Request, res: Response) => {
+    try {
+      const student = await prisma.student.findUnique({
+        where: { id: req.params.studentId },
+        select: { id: true, name: true, admissionNo: true, class: true, section: true },
+      });
+      if (!student) return res.status(404).json({ error: 'Student not found.' });
+
+      const invoices = await prisma.invoice.findMany({
+        where: { studentId: student.id, status: { not: 'voided' } },
+        include: {
+          payments: { select: { amount: true, creditAmount: true, status: true } },
+          items: { select: { name: true }, take: 1 },
+          migrationFeeRecord: {
+            select: {
+              id: true,
+              categoryId: true,
+              billingPeriod: true,
+              category: { select: { id: true, name: true, code: true } },
+            },
+          },
+        },
+        orderBy: [{ billingMonth: 'asc' }, { createdAt: 'asc' }],
+      });
+
+      const bills = invoices
+        .map((invoice) => {
+          const paid = roundMoney(netPaid(invoice.payments));
+          const balance = roundMoney(invoiceBalance(invoice, invoice.payments));
+          if (balance.lte(0)) return null;
+          const category = invoice.migrationFeeRecord?.category ?? null;
+          return {
+            invoiceId: invoice.id,
+            invoiceNo: invoice.invoiceNo,
+            feeRecordId: invoice.migrationFeeRecord?.id ?? null,
+            categoryId: category?.id ?? invoice.migrationFeeRecord?.categoryId ?? null,
+            categoryName:
+              category?.name ?? invoice.migrationFeeRecord?.category?.name ?? invoice.items[0]?.name ?? invoice.type,
+            categoryCode: category?.code ?? null,
+            billingPeriod:
+              invoice.migrationFeeRecord?.billingPeriod ?? invoice.billingMonth ?? null,
+            type: invoice.type,
+            totalAmount: roundMoney(invoice.totalAmount).toNumber(),
+            paidAmount: paid.toNumber(),
+            balance: balance.toNumber(),
+            state: paid.gt(0) ? ('Partial' as const) : ('Due' as const),
+            invoiceStatus: invoice.status,
+            dueDate: invoice.dueDate ? invoice.dueDate.toISOString() : null,
+            academicYear: invoice.academicYear,
+          };
+        })
+        .filter((bill): bill is NonNullable<typeof bill> => bill !== null);
+
+      const totalBalance = bills.reduce((sum, bill) => sum.plus(money(bill.balance)), money(0));
+      res.json({
+        student,
+        bills,
+        totalBalance: roundMoney(totalBalance).toNumber(),
+        total: bills.length,
+      });
+    } catch (error: any) {
+      return sendError(res, error);
+    }
+  },
+);
+
+/**
  * GET /fees/records
  * List fee records with filtering
  */
@@ -642,6 +856,15 @@ router.get('/records', authMiddleware, checkRole(['Admin']), async (req: Request
           assignment: {
             select: { id: true, amount: true },
           },
+          invoice: {
+            select: {
+              id: true,
+              invoiceNo: true,
+              totalAmount: true,
+              status: true,
+              payments: { select: { amount: true, creditAmount: true, status: true } },
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
         take: Math.min(parseInt(limit as string), 200),
@@ -650,8 +873,32 @@ router.get('/records', authMiddleware, checkRole(['Admin']), async (req: Request
       prisma.feeRecord.count({ where }),
     ]);
 
+    const mappedRecords = records.map((record) => {
+      const { invoice, ...rest } = record;
+      const paid = invoice ? roundMoney(netPaid(invoice.payments)) : money(0);
+      const balance = invoice ? roundMoney(invoiceBalance(invoice, invoice.payments)) : money(0);
+      const voided = String(invoice?.status ?? '').toLowerCase() === 'voided';
+      const invoiceState =
+        !invoice || voided
+          ? null
+          : balance.lte(0)
+            ? 'paid'
+            : paid.gt(0)
+              ? 'partial'
+              : 'due';
+      return {
+        ...rest,
+        invoiceId: invoice?.id ?? null,
+        invoiceNo: invoice?.invoiceNo ?? null,
+        invoicePaidAmount: paid.toNumber(),
+        invoiceBalance: balance.toNumber(),
+        invoiceStatus: invoice?.status ?? null,
+        invoiceState,
+      };
+    });
+
     res.json({
-      records,
+      records: mappedRecords,
       total,
       limit: Math.min(parseInt(limit as string), 200),
       offset: parseInt(offset as string),
@@ -874,7 +1121,9 @@ router.post(
       const lockKey = `student-fee-override:${studentId}:${categoryId}:${period ?? 'standing'}`;
       const { saved, wasUpdate } = await prisma.$transaction(
         async (tx) => {
-          await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+          await tx.$queryRaw<Array<{ locked: string }>>`
+            SELECT pg_advisory_xact_lock(hashtext(${lockKey}))::text AS locked
+          `;
 
           const existing = await tx.studentFeeOverride.findFirst({
             where: { studentId, categoryId, billingPeriod: period },
